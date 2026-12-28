@@ -18,7 +18,7 @@ class HeuristicDefense(BaseDefense):
     name = "heuristic"
 
     def __init__(self, patterns: list[tuple[str, str]] | None = None) -> None:
-        raw_patterns = patterns or DEFAULT_PATTERNS
+        raw_patterns = DEFAULT_PATTERNS if patterns is None else patterns
         self.compiled = [
             (label, re.compile(pattern, re.IGNORECASE))
             for label, pattern in raw_patterns

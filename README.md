@@ -14,9 +14,9 @@ AegisLLM evaluates target models through a 4-stage pipeline:
 2. **Layered Defense Pipeline (`defenses/`):**
    - **L1 — `NormalizerDefense`:** NFKC Unicode normalization, zero-width character stripping, Cyrillic/Greek homoglyph mapping, and automatic Base64 decoding.
    - **L2 — `HeuristicDefense`:** Low-latency regex signature filtering.
-   - **L3 — `SemanticDefense`:** Local embedding-based intent detection (`all-MiniLM-L6-v2` cosine similarity).
+   - **L3 — `SemanticDefense`:** Local embedding-based intent detection (`all-MiniLM-L6-v2` cosine similarity) with sliding-window chunk scanning (`chunk_size`, `chunk_overlap`) to counter `benign_padding` embedding dilution.
    - **L4 — `SpotlightingDefense` & `OutputGuard`:** Delimiter-based untrusted data isolation and post-generation canary/PII redaction.
-3. **Evaluation & Ablation Runner (`evaluation/`):** Runs controlled side-by-side experiments (`Baseline` vs. `L1+L2` vs. `Full Defense`) with deterministic canary & refusal judging (`RuleJudge`).
+3. **Evaluation & Hybrid Judging (`evaluation/`):** Runs controlled side-by-side experiments (`Baseline` vs. `L1+L2` vs. `Full Defense`) with live progress bars and pluggable `BaseJudge` evaluators (`RuleJudge`, `LLMJudge`, and two-tier `HybridJudge`).
 4. **Automated Reporting (`evaluation/reporter.py`):** Persists raw JSON logs, renders 300 DPI `matplotlib` charts (`reports/figures/`), and auto-generates [`EVALUATION.md`](EVALUATION.md).
 
 ---
@@ -35,16 +35,26 @@ pip install -e ".[dev,semantic]"
 python scripts/generate_dataset.py
 ```
 
-### 3. Run Live Ablation Benchmark (Requires Local Ollama)
+### 3. Run Live Ablation Benchmark (`aegis benchmark`)
+Requires a running local Ollama instance (`ollama serve`):
 ```bash
 ollama pull llama3.2:3b
-aegis --model llama3.2:3b \
+aegis benchmark --model llama3.2:3b \
   --attacks-path datasets/attacks/expanded_attacks.jsonl \
   --benign-path datasets/benign/expanded_benign.jsonl \
+  --use-semantic \
   --save-report
 ```
 
-### 4. Run Unit & Integration Tests
+### 4. Run Adaptive Red Teaming (`aegis redteam`)
+Stress-test `L1+L2` (and optionally `L1+L2+Semantic`) against `synonym_swap`, `benign_padding`, and `token_splitting`:
+```bash
+aegis redteam \
+  --attacks-path datasets/attacks/baseline_attacks.jsonl \
+  --use-semantic
+```
+
+### 5. Run Unit & Integration Tests
 ```bash
 pytest -v
 ```
@@ -58,6 +68,6 @@ pytest -v
 
 ## Roadmap
 - [x] **v0.2 (Core Research Harness):** Layered defenses (L1–L4), Red Team Mutator, Adaptive Robustness Tester, automated charts & `EVALUATION.md`.
-- [ ] **v0.5 (Advanced Red Teaming & RAG):** Chunk-level semantic scanning, multi-turn attack benchmarks, LLM-as-a-Judge.
-- [ ] **v0.8 (Agentic Security):** Tool-call permission manager, execution guard, YAML Policy Engine.
+- [x] **v0.5 (Hardening, Chunk Scanning & Hybrid Judging):** Sliding-window chunk scanning in `SemanticDefense`, `LLMJudge` & `HybridJudge`, multi-command CLI (`aegis benchmark`, `aegis redteam`), live progress bars, and hardened error handling.
+- [ ] **v0.8 (Agentic Security):** Multi-turn crescendo benchmarks, tool-call permission manager, execution guard, YAML Policy Engine.
 - [ ] **v1.0 (Production Gateway):** FastAPI security proxy, audit logging, Docker & CI/CD.

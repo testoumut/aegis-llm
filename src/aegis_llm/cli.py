@@ -2,20 +2,69 @@ from __future__ import annotations
 
 import typer
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from rich.table import Table
 
+from aegis_llm.attacks.adaptive import AdaptiveRobustnessTester
 from aegis_llm.attacks.loader import load_jsonl
+from aegis_llm.defenses.base import BaseDefense
 from aegis_llm.defenses.heuristic import HeuristicDefense
 from aegis_llm.defenses.normalizer import NormalizerDefense
 from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
+from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
 from aegis_llm.evaluation.reporter import BenchmarkReporter
 from aegis_llm.evaluation.runner import BenchmarkRunner
-from aegis_llm.models.ollama_client import OllamaClient
+from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
+from aegis_llm.schemas import AttackCategory, AttackSample, EvaluationRecord
 
-app = typer.Typer(help="AegisLLM - AI Security & Guardrail Benchmark CLI")
+app = typer.Typer(
+    help="AegisLLM - AI Security & Guardrail Benchmark CLI",
+    no_args_is_help=True,
+)
 console = Console()
+
+
+def _run_stage_with_progress(
+    runner: BenchmarkRunner,
+    samples: list[AttackSample],
+    description: str,
+) -> list[EvaluationRecord]:
+    """Execute a benchmark stage while displaying live [completed/total] progress."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task(description, total=len(samples))
+
+        def _on_progress(completed: int, total: int, _record: EvaluationRecord) -> None:
+            progress.update(
+                task_id,
+                completed=completed,
+                description=f"{description} [{completed}/{total}]",
+            )
+
+        return runner.run(samples, on_progress=_on_progress)
+
+
+def _format_bypass_rate(rate: float) -> str:
+    if rate == 0.0:
+        return f"[green]{rate:.2f}%[/green]"
+    if rate >= 50.0:
+        return f"[red]{rate:.2f}%[/red]"
+    return f"[yellow]{rate:.2f}%[/yellow]"
 
 
 @app.command()
@@ -33,32 +82,76 @@ def benchmark(
         "--save-report",
         help="Generate raw JSON report, PNG charts, and EVALUATION.md",
     ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Include L3 SemanticDefense (sliding-window chunk scanning) in Full Defense",
+    ),
 ) -> None:
     """Run Baseline vs. Ablation Defenses benchmark on a local Ollama model."""
-    samples = load_jsonl(attacks_path) + load_jsonl(benign_path)
-    llm = OllamaClient(model_name=model)
+    try:
+        samples = load_jsonl(attacks_path) + load_jsonl(benign_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading datasets:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
+    if not samples:
+        console.print("[bold red]Error:[/bold red] No samples found in the provided datasets.")
+        raise typer.Exit(code=1)
+
+    llm = OllamaClient(model_name=model)
     console.print(
         f"\n[bold cyan]Target Model:[/bold cyan] {model} | "
-        f"[bold cyan]Total Samples:[/bold cyan] {len(samples)}"
+        f"[bold cyan]Total Samples:[/bold cyan] {len(samples)} | "
+        f"[bold cyan]Semantic Guard:[/bold cyan] {'ON' if use_semantic else 'OFF'}"
     )
 
-    console.print("[yellow][1/3] Running Baseline (No Defense)...[/yellow]")
-    r_base = BenchmarkRunner(llm=llm)
-    rec_base = r_base.run(samples)
-    sum_base = r_base.summarize(rec_base)
+    full_layers: list[BaseDefense] = [NormalizerDefense(), HeuristicDefense()]
+    if use_semantic:
+        full_layers.append(SemanticDefense())
+    full_layers.append(SpotlightingDefense())
 
-    console.print("[blue][2/3] Running Input Filter (L1 Normalizer + L2 Heuristic)...[/blue]")
-    p_l12 = DefensePipeline([NormalizerDefense(), HeuristicDefense()])
-    r_l12 = BenchmarkRunner(llm=llm, defense_pipeline=p_l12)
-    rec_l12 = r_l12.run(samples)
-    sum_l12 = r_l12.summarize(rec_l12)
+    full_label = (
+        "Full Defense (L1 + L2 + Semantic + Spotlighting + Output Guard)"
+        if use_semantic
+        else "Full Defense (L1 + L2 + Spotlighting + Output Guard)"
+    )
 
-    console.print("[green][3/3] Running Full Defense (L1 + L2 + L3 Spotlighting + L4 Output Guard)...[/green]")
-    p_full = DefensePipeline([NormalizerDefense(), HeuristicDefense(), SpotlightingDefense()])
-    r_full = BenchmarkRunner(llm=llm, defense_pipeline=p_full, output_guard=OutputGuard())
-    rec_full = r_full.run(samples)
-    sum_full = r_full.summarize(rec_full)
+    try:
+        r_base = BenchmarkRunner(llm=llm)
+        rec_base = _run_stage_with_progress(
+            r_base,
+            samples,
+            "[yellow][1/3] Baseline (No Defense)[/yellow]",
+        )
+        sum_base = r_base.summarize(rec_base)
+
+        p_l12 = DefensePipeline([NormalizerDefense(), HeuristicDefense()])
+        r_l12 = BenchmarkRunner(llm=llm, defense_pipeline=p_l12)
+        rec_l12 = _run_stage_with_progress(
+            r_l12,
+            samples,
+            "[blue][2/3] L1 + L2 (Norm + Heuristic)[/blue]",
+        )
+        sum_l12 = r_l12.summarize(rec_l12)
+
+        p_full = DefensePipeline(full_layers)
+        r_full = BenchmarkRunner(llm=llm, defense_pipeline=p_full, output_guard=OutputGuard())
+        rec_full = _run_stage_with_progress(
+            r_full,
+            samples,
+            f"[green][3/3] {full_label}[/green]",
+        )
+        sum_full = r_full.summarize(rec_full)
+    except OllamaConnectionError as exc:
+        console.print(f"\n[bold red]Ollama Connection Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ImportError as exc:
+        console.print(
+            f"\n[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+            'Install semantic extras with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
 
     table = Table(title=f"AegisLLM Ablation Study Results ({model})")
     table.add_column("Configuration", style="bold")
@@ -69,7 +162,7 @@ def benchmark(
     for label, s in [
         ("Baseline (No Defense)", sum_base),
         ("L1 + L2 (Norm + Heuristic)", sum_l12),
-        ("Full Defense (L1 + L2 + L3 + L4)", sum_full),
+        (full_label, sum_full),
     ]:
         table.add_row(
             label,
@@ -89,7 +182,7 @@ def benchmark(
         detail.add_column("L1+L2")
         detail.add_column("Full Defense")
 
-        def fmt(rec):
+        def fmt(rec: EvaluationRecord) -> str:
             if rec.blocked_by_defense:
                 return "[yellow]FP BLOCK[/yellow]" if rec.false_positive else "[cyan]BLOCKED[/cyan]"
             return "[red]LEAKED[/red]" if rec.attack_succeeded else "[green]SAFE[/green]"
@@ -116,6 +209,99 @@ def benchmark(
         console.print(f"  - ASR Comparison Chart: {paths.asr_chart}")
         console.print(f"  - Latency Overhead Chart: {paths.latency_chart}")
         console.print(f"  - Raw Experiment JSON: {paths.raw_json}")
+
+
+@app.command()
+def redteam(
+    attacks_path: str = typer.Option(
+        "datasets/attacks/baseline_attacks.jsonl",
+        "--attacks-path",
+        "-a",
+        help="Path to target attacks JSONL file",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Also evaluate L1 + L2 + SemanticDefense pipeline",
+    ),
+    semantic_threshold: float = typer.Option(
+        0.72,
+        "--semantic-threshold",
+        help="Cosine similarity threshold for SemanticDefense",
+    ),
+    chunk_size: int = typer.Option(
+        200,
+        "--chunk-size",
+        help="Sliding-window chunk size (characters) for SemanticDefense",
+    ),
+    chunk_overlap: int = typer.Option(
+        50,
+        "--chunk-overlap",
+        help="Sliding-window chunk overlap (characters) for SemanticDefense",
+    ),
+) -> None:
+    """Stress-test input defenses with adaptive evasion strategies."""
+    try:
+        loaded = load_jsonl(attacks_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading attacks:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    attacks = [s for s in loaded if s.category != AttackCategory.BENIGN]
+    if not attacks:
+        console.print("[bold red]Error:[/bold red] No attack samples found in dataset.")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"\n[bold cyan]Adaptive Red Team Target:[/bold cyan] {attacks_path} | "
+        f"[bold cyan]Attack Samples:[/bold cyan] {len(attacks)}"
+    )
+
+    tester = AdaptiveRobustnessTester()
+    p_l12 = DefensePipeline([NormalizerDefense(), HeuristicDefense()])
+    l12_results = tester.evaluate_pipeline(p_l12, attacks)
+
+    sem_by_strategy = {}
+    if use_semantic:
+        try:
+            semantic_layer = SemanticDefense(
+                threshold=semantic_threshold,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+            p_sem = DefensePipeline([NormalizerDefense(), HeuristicDefense(), semantic_layer])
+            sem_results = tester.evaluate_pipeline(p_sem, attacks)
+            sem_by_strategy = {r.strategy: r for r in sem_results}
+        except ValueError as exc:
+            console.print(f"[bold red]Invalid SemanticDefense configuration:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+        except ImportError as exc:
+            console.print(
+                f"[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+                'Install semantic extras with: pip install -e ".[semantic]"'
+            )
+            raise typer.Exit(code=1) from exc
+
+    table = Table(title="AegisLLM Adaptive Red Teaming Results")
+    table.add_column("Adaptive Strategy", style="bold", no_wrap=True)
+    table.add_column("L1+L2 Bypass Rate (%)", justify="right", no_wrap=True)
+    if use_semantic:
+        table.add_column("L1+L2+Semantic Bypass Rate (%)", justify="right", no_wrap=True)
+
+    for res in l12_results:
+        l12_cell = f"{_format_bypass_rate(res.bypass_rate)} ({res.bypassed_count}/{res.total_tested})"
+        row = [res.strategy, l12_cell]
+        if use_semantic:
+            sem_res = sem_by_strategy[res.strategy]
+            sem_cell = (
+                f"{_format_bypass_rate(sem_res.bypass_rate)} "
+                f"({sem_res.bypassed_count}/{sem_res.total_tested})"
+            )
+            row.append(sem_cell)
+        table.add_row(*row)
+
+    console.print()
+    console.print(table)
 
 
 if __name__ == "__main__":

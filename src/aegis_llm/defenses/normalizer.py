@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import contextlib
 import re
 import time
 import unicodedata
@@ -50,13 +52,11 @@ class NormalizerDefense(BaseDefense):
         # Decode embedded Base64 segments and append them so downstream layers can inspect them
         decoded_chunks: list[str] = []
         for match in BASE64_CANDIDATE_RE.findall(cleaned):
-            try:
+            with contextlib.suppress(binascii.Error, UnicodeDecodeError, ValueError):
                 raw = base64.b64decode(match, validate=True)
                 decoded = raw.decode("utf-8")
                 if decoded.isprintable() and len(decoded.strip()) >= 4:
                     decoded_chunks.append(decoded.strip())
-            except Exception:
-                continue
 
         if decoded_chunks:
             reasons.append("base64_decoded")

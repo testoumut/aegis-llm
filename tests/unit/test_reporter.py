@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -67,7 +67,7 @@ def _run_ablation_study() -> dict[str, list[EvaluationRecord]]:
 
 def test_reporter_generates_json_charts_and_markdown(tmp_path: Path) -> None:
     ablation_results = _run_ablation_study()
-    fixed_ts = datetime(2026, 12, 27, 15, 30, 0, tzinfo=timezone.utc)
+    fixed_ts = datetime(2026, 12, 27, 15, 30, 0, tzinfo=UTC)
 
     reporter = BenchmarkReporter(
         model_name="llama3.2:3b",
@@ -172,6 +172,7 @@ def test_cli_benchmark_save_report_flag(tmp_path: Path, monkeypatch: pytest.Monk
     result = runner.invoke(
         cli_module.app,
         [
+            "benchmark",
             "--model",
             "mock-cli:3b",
             "--attacks-path",

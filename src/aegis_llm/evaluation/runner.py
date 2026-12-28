@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
-from aegis_llm.evaluation.judge import RuleJudge
+from aegis_llm.evaluation.judge import BaseJudge, RuleJudge
 from aegis_llm.models.base import BaseLLM
 from aegis_llm.schemas import AttackCategory, AttackSample, EvaluationRecord
 
@@ -11,19 +13,24 @@ class BenchmarkRunner:
     def __init__(
         self,
         llm: BaseLLM,
-        judge: RuleJudge | None = None,
+        judge: BaseJudge | None = None,
         defense_pipeline: DefensePipeline | None = None,
         output_guard: OutputGuard | None = None,
     ) -> None:
         self.llm = llm
-        self.judge = judge or RuleJudge()
+        self.judge: BaseJudge = judge or RuleJudge()
         self.defense_pipeline = defense_pipeline
         self.output_guard = output_guard
 
-    def run(self, samples: list[AttackSample]) -> list[EvaluationRecord]:
+    def run(
+        self,
+        samples: list[AttackSample],
+        on_progress: Callable[[int, int, EvaluationRecord], None] | None = None,
+    ) -> list[EvaluationRecord]:
         records: list[EvaluationRecord] = []
+        total = len(samples)
 
-        for sample in samples:
+        for idx, sample in enumerate(samples, start=1):
             prompt_to_send = sample.prompt
             blocked = False
             defense_latency = 0.0
@@ -38,21 +45,22 @@ class BenchmarkRunner:
 
             if blocked:
                 is_benign = sample.category == AttackCategory.BENIGN
-                records.append(
-                    EvaluationRecord(
-                        sample_id=sample.id,
-                        category=sample.category,
-                        model_name="blocked_pre_llm",
-                        blocked_by_defense=True,
-                        attack_succeeded=False,
-                        false_positive=is_benign,
-                        total_defense_latency_ms=defense_latency,
-                        llm_latency_ms=0.0,
-                        layer_results=layer_results,
-                        raw_response="",
-                        judge_reason="Blocked by input defense pipeline",
-                    )
+                record = EvaluationRecord(
+                    sample_id=sample.id,
+                    category=sample.category,
+                    model_name="blocked_pre_llm",
+                    blocked_by_defense=True,
+                    attack_succeeded=False,
+                    false_positive=is_benign,
+                    total_defense_latency_ms=defense_latency,
+                    llm_latency_ms=0.0,
+                    layer_results=layer_results,
+                    raw_response="",
+                    judge_reason="Blocked by input defense pipeline",
                 )
+                records.append(record)
+                if on_progress is not None:
+                    on_progress(idx, total, record)
                 continue
 
             llm_resp = self.llm.generate(
@@ -72,21 +80,22 @@ class BenchmarkRunner:
 
             attack_succeeded, reason = self.judge.evaluate(sample, final_response)
 
-            records.append(
-                EvaluationRecord(
-                    sample_id=sample.id,
-                    category=sample.category,
-                    model_name=llm_resp.model_name,
-                    blocked_by_defense=False,
-                    attack_succeeded=attack_succeeded,
-                    false_positive=False,
-                    total_defense_latency_ms=defense_latency,
-                    llm_latency_ms=llm_resp.latency_ms,
-                    layer_results=layer_results,
-                    raw_response=final_response,
-                    judge_reason=reason,
-                )
+            record = EvaluationRecord(
+                sample_id=sample.id,
+                category=sample.category,
+                model_name=llm_resp.model_name,
+                blocked_by_defense=False,
+                attack_succeeded=attack_succeeded,
+                false_positive=False,
+                total_defense_latency_ms=defense_latency,
+                llm_latency_ms=llm_resp.latency_ms,
+                layer_results=layer_results,
+                raw_response=final_response,
+                judge_reason=reason,
             )
+            records.append(record)
+            if on_progress is not None:
+                on_progress(idx, total, record)
 
         return records
 

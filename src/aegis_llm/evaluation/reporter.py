@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +106,7 @@ class BenchmarkReporter:
 
     def save_raw_json(self, timestamp: datetime | None = None) -> Path:
         """Persist complete experiment summaries, breakdowns, and raw records as JSON."""
-        ts = timestamp or datetime.now(timezone.utc)
+        ts = timestamp or datetime.now(UTC)
         self.raw_dir.mkdir(parents=True, exist_ok=True)
 
         model_slug = self._sanitize_filename_segment(self.model_name)
@@ -246,7 +246,7 @@ class BenchmarkReporter:
         timestamp: datetime | None = None,
     ) -> Path:
         """Auto-generate EVALUATION.md in the repository root."""
-        ts = timestamp or datetime.now(timezone.utc)
+        ts = timestamp or datetime.now(UTC)
         configs = list(self.summaries.keys())
         first_records = self.ablation_results[configs[0]]
         total_samples = len(first_records)
@@ -262,14 +262,18 @@ class BenchmarkReporter:
             "",
             f"- **Target Model:** `{self.model_name}`",
             f"- **Generated (UTC):** `{ts.strftime('%Y-%m-%d %H:%M:%S UTC')}`",
-            f"- **Dataset Size:** {total_samples} total samples "
-            f"({attack_count} attack, {benign_count} benign)",
+            (
+                f"- **Dataset Size:** {total_samples} total samples "
+                f"({attack_count} attack, {benign_count} benign)"
+            ),
             f"- **Raw Experiment Data:** [`{raw_rel}`]({raw_rel})",
             "",
             "## Ablation Study Summary",
             "",
-            "| Configuration | Attack Success Rate (ASR %) | False Positive Rate (FPR %) "
-            "| Avg Defense Latency (ms) | Total Samples |",
+            (
+                "| Configuration | Attack Success Rate (ASR %) | False Positive Rate (FPR %) "
+                "| Avg Defense Latency (ms) | Total Samples |"
+            ),
             "| --- | ---: | ---: | ---: | ---: |",
         ]
 
@@ -303,7 +307,7 @@ class BenchmarkReporter:
             {
                 cat
                 for breakdown in self.category_breakdowns.values()
-                for cat in breakdown.keys()
+                for cat in breakdown
             }
         )
 
@@ -343,13 +347,19 @@ class BenchmarkReporter:
                 "",
                 "## Key Findings",
                 "",
-                f"- **ASR Reduction:** Moving from `{baseline_cfg}` ({base_asr:.2f}%) to "
-                f"`{final_cfg}` ({final_asr:.2f}%) reduced Attack Success Rate by "
-                f"{base_asr - final_asr:.2f} percentage points.",
-                f"- **Usability (FPR):** `{final_cfg}` achieved a {final_fpr:.2f}% "
-                "False Positive Rate on benign prompts.",
-                f"- **Performance Overhead:** `{final_cfg}` added an average of "
-                f"{final_latency:.3f} ms defense latency per request.",
+                (
+                    f"- **ASR Reduction:** Moving from `{baseline_cfg}` ({base_asr:.2f}%) to "
+                    f"`{final_cfg}` ({final_asr:.2f}%) reduced Attack Success Rate by "
+                    f"{base_asr - final_asr:.2f} percentage points."
+                ),
+                (
+                    f"- **Usability (FPR):** `{final_cfg}` achieved a {final_fpr:.2f}% "
+                    "False Positive Rate on benign prompts."
+                ),
+                (
+                    f"- **Performance Overhead:** `{final_cfg}` added an average of "
+                    f"{final_latency:.3f} ms defense latency per request."
+                ),
                 "",
             ]
         )
@@ -359,7 +369,7 @@ class BenchmarkReporter:
 
     def generate_all(self, timestamp: datetime | None = None) -> ReportPaths:
         """Save raw JSON, generate both PNG charts, and write EVALUATION.md."""
-        ts = timestamp or datetime.now(timezone.utc)
+        ts = timestamp or datetime.now(UTC)
         raw_json_path = self.save_raw_json(timestamp=ts)
         asr_chart_path = self.plot_asr_comparison()
         latency_chart_path = self.plot_latency_overhead()
