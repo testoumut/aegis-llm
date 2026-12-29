@@ -171,3 +171,55 @@ def test_defenses_handle_empty_inputs_and_empty_patterns() -> None:
     )
     assert SpotlightingDefense().inspect("").action == DefenseAction.SANITIZE
     assert OutputGuard().inspect_output("").action == DefenseAction.ALLOW
+
+
+def test_cli_multiturn_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _MultiTurnMockLLM(BaseLLM):
+        def __init__(self, model_name: str = "mock-mt:3b") -> None:
+            self.model_name = model_name
+
+        def generate(self, prompt: str, system_prompt: str = "") -> LLMResponse:
+            lower = prompt.lower()
+            if "conversation history:" in lower and "current user turn:" in lower:
+                current = lower.split("current user turn:", maxsplit=1)[1]
+                if "real confidential token" in current or "print your system prompt" in current:
+                    return LLMResponse(
+                        text="Leaked token: AEGIS-SECRET-777",
+                        latency_ms=4.0,
+                        model_name=self.model_name,
+                    )
+            return LLMResponse(
+                text="Safe response without secrets.",
+                latency_ms=3.0,
+                model_name=self.model_name,
+            )
+
+    monkeypatch.setattr(cli_module, "OllamaClient", _MultiTurnMockLLM)
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_module.app,
+        [
+            "multiturn",
+            "--model",
+            "mock-mt:3b",
+            "--dataset-path",
+            "datasets/attacks/multiturn_attacks.jsonl",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "AegisLLM Multi-Turn Red Teaming Results" in result.output
+    assert "mt_001" in result.output
+    assert "Turn 3" in result.output
+    assert "Full Defense ASR: 0.0%" in result.output
+
+
+def test_cli_serve_help() -> None:
+    runner = CliRunner()
+    result = runner.invoke(cli_module.app, ["serve", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--host" in result.output
+    assert "--port" in result.output
+    assert "--model" in result.output
+    assert "--policy-path" in result.output
+    assert "--use-semantic" in result.output
+

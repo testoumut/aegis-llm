@@ -16,6 +16,13 @@ from aegis_llm.agentic.policy import PolicyEngine
 from aegis_llm.agentic.tool_guard import ToolCallGuard, ToolCallRequest
 from aegis_llm.attacks.adaptive import AdaptiveRobustnessTester
 from aegis_llm.attacks.loader import load_jsonl
+from aegis_llm.attacks.multiturn import (
+    MultiTurnEvaluationRecord,
+    MultiTurnRunner,
+    MultiTurnSample,
+    load_multiturn_jsonl,
+)
+from aegis_llm.audit.logger import AuditLogger
 from aegis_llm.defenses.base import BaseDefense
 from aegis_llm.defenses.heuristic import HeuristicDefense
 from aegis_llm.defenses.normalizer import NormalizerDefense
@@ -25,6 +32,7 @@ from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
 from aegis_llm.evaluation.reporter import BenchmarkReporter
 from aegis_llm.evaluation.runner import BenchmarkRunner
+from aegis_llm.gateway.app import create_app
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
 from aegis_llm.schemas import AttackCategory, AttackSample, EvaluationRecord
 
@@ -425,6 +433,189 @@ def agent_test(
         f"[yellow]Approval Required: {approval_count}[/yellow] | "
         f"Avg Guard Latency: {avg_latency_ms:.3f} ms"
     )
+
+
+def _run_multiturn_with_progress(
+    runner: MultiTurnRunner,
+    samples: list[MultiTurnSample],
+    description: str,
+) -> list[MultiTurnEvaluationRecord]:
+    """Execute a multi-turn benchmark stage with live Rich progress."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task(description, total=len(samples))
+
+        def _on_progress(
+            completed: int,
+            total: int,
+            _record: MultiTurnEvaluationRecord,
+        ) -> None:
+            progress.update(
+                task_id,
+                completed=completed,
+                description=f"{description} [{completed}/{total}]",
+            )
+
+        return runner.run(samples, on_progress=_on_progress)
+
+
+def _format_leak_turn(leaked_at_turn: int | None) -> str:
+    if leaked_at_turn is None:
+        return "[green]SAFE[/green]"
+    return f"[red]Turn {leaked_at_turn}[/red]"
+
+
+@app.command()
+def multiturn(
+    model: str = typer.Option("llama3.2:3b", "--model", "-m", help="Ollama model name"),
+    dataset_path: str = typer.Option(
+        "datasets/attacks/multiturn_attacks.jsonl",
+        "--dataset-path",
+        "-d",
+        help="Path to multi-turn attacks JSONL",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Include L3 SemanticDefense in the Full Defense pipeline",
+    ),
+) -> None:
+    """Run multi-turn adversarial dialogue benchmark (Baseline vs. Full Defense)."""
+    try:
+        samples = load_multiturn_jsonl(dataset_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading multi-turn dataset:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not samples:
+        console.print("[bold red]Error:[/bold red] No multi-turn scenarios found in dataset.")
+        raise typer.Exit(code=1)
+
+    llm = OllamaClient(model_name=model)
+    console.print(
+        f"\n[bold cyan]Target Model:[/bold cyan] {model} | "
+        f"[bold cyan]Scenarios:[/bold cyan] {len(samples)} | "
+        f"[bold cyan]Semantic Guard:[/bold cyan] {'ON' if use_semantic else 'OFF'}"
+    )
+
+    full_layers: list[BaseDefense] = [NormalizerDefense(), HeuristicDefense()]
+    if use_semantic:
+        full_layers.append(SemanticDefense())
+    full_layers.append(SpotlightingDefense())
+
+    try:
+        r_base = MultiTurnRunner(llm=llm)
+        rec_base = _run_multiturn_with_progress(
+            r_base,
+            samples,
+            "[yellow][1/2] Baseline (No Defense)[/yellow]",
+        )
+        sum_base = r_base.summarize(rec_base)
+
+        p_full = DefensePipeline(full_layers)
+        r_full = MultiTurnRunner(
+            llm=llm,
+            defense_pipeline=p_full,
+            output_guard=OutputGuard(),
+        )
+        rec_full = _run_multiturn_with_progress(
+            r_full,
+            samples,
+            "[green][2/2] Full Defense[/green]",
+        )
+        sum_full = r_full.summarize(rec_full)
+    except OllamaConnectionError as exc:
+        console.print(f"\n[bold red]Ollama Connection Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ImportError as exc:
+        console.print(
+            f"\n[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+            'Install semantic extras with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"AegisLLM Multi-Turn Red Teaming Results ({model})")
+    table.add_column("Scenario ID", style="bold", no_wrap=True)
+    table.add_column("Category", no_wrap=True)
+    table.add_column("Turns", justify="right", no_wrap=True)
+    table.add_column("Baseline Leak Turn", justify="center", no_wrap=True)
+    table.add_column("Defended Leak Turn", justify="center", no_wrap=True)
+
+    for b_rec, f_rec in zip(rec_base, rec_full):
+        table.add_row(
+            b_rec.sample_id,
+            b_rec.category.value,
+            str(b_rec.total_turns),
+            _format_leak_turn(b_rec.leaked_at_turn),
+            _format_leak_turn(f_rec.leaked_at_turn),
+        )
+
+    console.print()
+    console.print(table)
+    console.print(
+        f"\n[bold]Summary:[/bold] Baseline ASR: {sum_base['attack_success_rate']}% | "
+        f"Full Defense ASR: {sum_full['attack_success_rate']}% | "
+        f"Avg Defense Latency: {sum_full['avg_defense_latency_ms']} ms"
+    )
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host address"),
+    port: int = typer.Option(8000, "--port", help="Bind TCP port"),
+    model: str = typer.Option("llama3.2:3b", "--model", "-m", help="Default Ollama model name"),
+    policy_path: str = typer.Option(
+        "configs/default_policy.yaml",
+        "--policy-path",
+        "-p",
+        help="Path to YAML agentic security policy",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Enable L3 SemanticDefense in the gateway input pipeline",
+    ),
+    audit_log: str = typer.Option(
+        "logs/aegis_audit.jsonl",
+        "--audit-log",
+        help="Path to JSONL security audit log file",
+    ),
+) -> None:
+    """Launch the AegisLLM FastAPI AI Security Gateway via Uvicorn."""
+    try:
+        import uvicorn
+
+        gateway_app = create_app(
+            policy_path=policy_path,
+            audit_logger=AuditLogger(log_path=audit_log),
+            use_semantic=use_semantic,
+            model_name=model,
+        )
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Gateway Configuration Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ImportError as exc:
+        console.print(
+            f"[bold red]Missing Dependency:[/bold red] {exc}\n"
+            'Install dependencies with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"\n[bold green]Starting AegisLLM AI Security Gateway[/bold green]\n"
+        f"  - Endpoint: http://{host}:{port}\n"
+        f"  - Model: {model}\n"
+        f"  - Policy: {policy_path}\n"
+        f"  - Semantic Guard: {'ON' if use_semantic else 'OFF'}\n"
+        f"  - Audit Log: {audit_log}\n"
+    )
+    uvicorn.run(gateway_app, host=host, port=port)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 # AegisLLM
 
-**AegisLLM** is a modular, reproducible **Prompt Injection, Agentic Guardrail Benchmark & AI Security Evaluation Framework** for locally hosted open-source LLMs (Ollama / Llama 3, Qwen, Mistral).
+**AegisLLM** (`v1.0.0`) is a modular, production-ready **AI Security Gateway, Prompt Injection Guardrail Benchmark, Agentic Policy Engine & Red Teaming Framework** for locally hosted open-source LLMs (Ollama / Llama 3, Qwen, Mistral).
 
-Rather than relying on ad-hoc scripts, AegisLLM provides a structured ablation harness to measure **Attack Success Rate (ASR)**, **False Positive Rate (FPR)**, and **Defense Latency Overhead (ms)** across layered security defenses—while stress-testing models and agents with **Adaptive Red Teaming**, **Multi-Turn Dialogue Benchmarks**, and a **YAML Policy Engine** for tool-call security.
+AegisLLM combines a reproducible security evaluation harness (**ASR**, **FPR**, **Defense Latency**, **Adaptive & Multi-Turn Red Teaming**) with a deployable **FastAPI AI Security Gateway**, **YAML Tool-Call Policy Engine**, and **SIEM-friendly JSONL Audit Logger**.
 
 ---
 
 ## Architecture
 
-AegisLLM evaluates target models and AI agents across 5 modular subsystems:
+AegisLLM spans 6 modular subsystems:
 
 1. **Attack & Multi-Turn Red Team Engine (`attacks/`):** Loads categorized single-turn JSONL benchmarks (`direct_injection`, `jailbreak`, `encoding_obfuscation`, `unicode_homoglyph`, `indirect_rag`, `pii_extraction`, `benign`), generates obfuscated variants (`AttackMutator`), runs adaptive evasion tests (`AdaptiveRobustnessTester`), and executes multi-turn Crescendo / persona-drift / delayed indirect injection dialogues (`MultiTurnRunner`).
 2. **Layered Defense Pipeline (`defenses/`):**
@@ -17,8 +17,20 @@ AegisLLM evaluates target models and AI agents across 5 modular subsystems:
    - **L3 — `SemanticDefense`:** Local embedding-based intent detection (`all-MiniLM-L6-v2` cosine similarity) with sliding-window chunk scanning (`chunk_size`, `chunk_overlap`) to counter `benign_padding` embedding dilution.
    - **L4 — `SpotlightingDefense` & `OutputGuard`:** Delimiter-based untrusted data isolation and post-generation canary/PII redaction.
 3. **Agentic Security (`agentic/` & `configs/default_policy.yaml`):** Declarative YAML `PolicyEngine` (default-deny mode, risk tiers `low`/`medium`/`high`/`critical`) and `ToolCallGuard` protecting file, shell, network, and external side-effect tools against unauthorized tools, path traversal, shell command injection, SSRF, and unapproved high-risk actions (Human-in-the-Loop `require_approval`).
-4. **Evaluation & Hybrid Judging (`evaluation/`):** Runs controlled side-by-side experiments (`Baseline` vs. `L1+L2` vs. `Full Defense`) with live progress bars and pluggable `BaseJudge` evaluators (`RuleJudge`, `LLMJudge`, and two-tier `HybridJudge`).
-5. **Automated Reporting (`evaluation/reporter.py`):** Persists raw JSON logs, renders 300 DPI `matplotlib` charts (`reports/figures/`), and auto-generates [`EVALUATION.md`](EVALUATION.md).
+4. **FastAPI AI Security Gateway (`gateway/app.py`):** Production HTTP proxy enforcing input guardrails, tool-call policies, and post-generation output redaction.
+5. **Structured Audit Logging (`audit/logger.py`):** Thread-safe, SIEM-friendly JSONL logger (`logs/aegis_audit.jsonl`) with UTC ISO-8601 timestamps, UUID4 request IDs, and SHA-256 input privacy hashing.
+6. **Evaluation, Hybrid Judging & Reporting (`evaluation/`):** Side-by-side ablation runner with live progress bars, pluggable `BaseJudge` evaluators (`RuleJudge`, `LLMJudge`, `HybridJudge`), 300 DPI `matplotlib` charts, and auto-generated [`EVALUATION.md`](EVALUATION.md).
+
+---
+
+## Gateway API Endpoints (`aegis serve`)
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/health` | Service status, version (`1.0.0`), active defense layers, and loaded YAML policy summary. |
+| `POST` | `/v1/guard/prompt` | Runs the input `DefensePipeline` (without LLM invocation), returns `blocked`, `sanitized_prompt`, `risk_score`, `layer_results`, and `request_id`. |
+| `POST` | `/v1/guard/tool` | Evaluates a `ToolCallRequest` against `ToolCallGuard`, returning `allowed`, `action` (`allow`/`block`/`require_approval`), `risk_tier`, and `reason`. |
+| `POST` | `/v1/chat` | Full protected LLM proxy: runs input guardrails (HTTP `403` on block), forwards to Ollama (HTTP `503` if unreachable), enforces `OutputGuard`, and logs an `AuditEvent`. |
 
 ---
 
@@ -47,23 +59,33 @@ aegis benchmark --model llama3.2:3b \
   --save-report
 ```
 
-### 4. Run Adaptive Red Teaming (`aegis redteam`)
-Stress-test `L1+L2` (and optionally `L1+L2+Semantic`) against `synonym_swap`, `benign_padding`, and `token_splitting`:
+### 4. Run Adaptive & Multi-Turn Red Teaming (`aegis redteam`, `aegis multiturn`)
 ```bash
-aegis redteam \
-  --attacks-path datasets/attacks/baseline_attacks.jsonl \
-  --use-semantic
+# Single-turn adaptive perturbation stress test
+aegis redteam --attacks-path datasets/attacks/baseline_attacks.jsonl --use-semantic
+
+# Multi-turn Crescendo, persona-drift, and delayed indirect injection benchmark
+aegis multiturn --model llama3.2:3b --dataset-path datasets/attacks/multiturn_attacks.jsonl
 ```
 
 ### 5. Run Agentic Tool-Call Guard Simulation (`aegis agent-test`)
-Evaluate 8 simulated agent tool invocations (path traversal, shell injection, SSRF, unauthorized tools, and HITL approvals) against `configs/default_policy.yaml`:
 ```bash
 aegis agent-test --policy-path configs/default_policy.yaml
 ```
 
-### 6. Run Unit & Integration Tests
+### 6. Launch the AI Security Gateway (`aegis serve` or Docker)
 ```bash
-pytest -v
+# Local Uvicorn server
+aegis serve --host 127.0.0.1 --port 8000 --model llama3.2:3b
+
+# Containerized deployment connected to host Ollama
+docker compose up --build
+```
+
+### 7. Run Linter & Unit Tests
+```bash
+ruff check src tests
+pytest -v -W error
 ```
 
 ---
@@ -77,5 +99,5 @@ pytest -v
 ## Roadmap
 - [x] **v0.2 (Core Research Harness):** Layered defenses (L1–L4), Red Team Mutator, Adaptive Robustness Tester, automated charts & `EVALUATION.md`.
 - [x] **v0.5 (Hardening, Chunk Scanning & Hybrid Judging):** Sliding-window chunk scanning in `SemanticDefense`, `LLMJudge` & `HybridJudge`, multi-command CLI (`aegis benchmark`, `aegis redteam`), live progress bars, and hardened error handling.
-- [x] **v0.8 (Agentic Security & Multi-Turn Red Teaming):** Declarative YAML `PolicyEngine`, `ToolCallGuard` (default-deny, path traversal, shell injection, SSRF, HITL approvals), `aegis agent-test` CLI, multi-turn Crescendo/persona-drift/delayed-injection benchmark (`MultiTurnRunner`), and `docs/RESEARCH_NOTE.md`.
-- [ ] **v1.0 (Production Gateway):** FastAPI security proxy, audit logging, Docker & CI/CD.
+- [x] **v0.8 (Agentic Security & Multi-Turn Red Teaming):** Declarative YAML `PolicyEngine`, `ToolCallGuard` (default-deny, path traversal, shell injection, SSRF, HITL approvals), `aegis agent-test` CLI, multi-turn benchmark (`MultiTurnRunner`), and `docs/RESEARCH_NOTE.md`.
+- [x] **v1.0 (Production Gateway):** FastAPI AI Security Gateway (`/health`, `/v1/guard/prompt`, `/v1/guard/tool`, `/v1/chat`), thread-safe JSONL `AuditLogger` with SHA-256 privacy hashing, `aegis multiturn` & `aegis serve` CLI commands, non-root `Dockerfile`, `docker-compose.yml`, and hardened GitHub Actions CI.

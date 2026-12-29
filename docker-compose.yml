@@ -1,0 +1,17 @@
+services:
+  aegis-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aegis-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      AEGIS_AUDIT_LOG_PATH: "/app/logs/aegis_audit.jsonl"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./configs:/app/configs:ro
+      - ./logs:/app/logs
+    restart: unless-stopped

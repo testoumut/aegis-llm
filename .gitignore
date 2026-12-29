@@ -19,5 +19,6 @@ build/
 .vscode/
 .idea/
 
-# Local environment secrets
+# Local environment secrets & runtime logs
 .env
+logs/
