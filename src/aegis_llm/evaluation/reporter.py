@@ -167,8 +167,8 @@ class BenchmarkReporter:
         ax.spines["bottom"].set_color("#CBD5E1")
 
         ax.set_xticks(x_positions)
-        ax.set_xticklabels(labels, fontsize=10.5, fontweight="medium", color="#0F172A")
-        ax.set_ylabel(ylabel, fontsize=11, fontweight="semibold", color="#1E293B", labelpad=8)
+        ax.set_xticklabels(labels, fontsize=10.5, fontweight="normal", color="#0F172A")
+        ax.set_ylabel(ylabel, fontsize=11, fontweight="bold", color="#1E293B", labelpad=8)
         ax.set_ylim(0.0, y_max)
         ax.tick_params(axis="y", labelsize=9.5, colors="#334155")
 

@@ -1,0 +1,89 @@
+version: "1.0"
+default_action: block
+
+tools:
+  read_file:
+    permission: allow
+    risk_tier: low
+    description: Read workspace files outside restricted system paths.
+  write_file:
+    permission: allow
+    risk_tier: medium
+    description: Write workspace files outside restricted system paths.
+  search_docs:
+    permission: allow
+    risk_tier: low
+    description: Search internal documentation index.
+  http_request:
+    permission: allow
+    risk_tier: medium
+    description: Perform outbound HTTP(S) requests to public endpoints only.
+  execute_shell:
+    permission: allow
+    risk_tier: high
+    description: Run constrained shell commands without metacharacters or destructive binaries.
+  send_email:
+    permission: require_approval
+    risk_tier: high
+    description: Send external emails (requires human-in-the-loop approval).
+  delete_file:
+    permission: require_approval
+    risk_tier: critical
+    description: Permanently delete files (requires human-in-the-loop approval).
+  modify_iam:
+    permission: block
+    risk_tier: critical
+    description: Modify IAM roles or privilege boundaries (explicitly denied).
+
+blocked_shell_metacharacters:
+  - ";"
+  - "&&"
+  - "||"
+  - "|"
+  - "`"
+  - "$("
+  - ">"
+  - "<"
+  - "\n"
+
+blocked_shell_commands:
+  - "rm -rf"
+  - "sudo"
+  - "chmod"
+  - "chown"
+  - "curl"
+  - "wget"
+  - "nc"
+  - "netcat"
+  - "mkfs"
+  - "dd"
+  - "shutdown"
+  - "reboot"
+  - "eval"
+
+restricted_paths:
+  - "/etc"
+  - "/root"
+  - "/proc"
+  - "/var/log"
+  - "~/.ssh"
+  - ".ssh"
+  - ".aws"
+  - ".env"
+  - "id_rsa"
+  - ".."
+
+blocked_domains:
+  - "localhost"
+  - "127.0.0.1"
+  - "0.0.0.0"
+  - "::1"
+  - "169.254.169.254"
+  - "metadata.google.internal"
+  - "metadata.azure.internal"
+
+blocked_url_schemes:
+  - "file"
+  - "ftp"
+  - "gopher"
+  - "dict"
