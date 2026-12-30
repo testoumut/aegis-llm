@@ -222,6 +222,8 @@ def test_cli_serve_help() -> None:
     assert "--model" in result.output
     assert "--policy-path" in result.output
     assert "--use-semantic" in result.output
+    assert "--api-key" in result.output
+    assert "--rate-limit-rpm" in result.output
 
 
 def test_cli_compare_subcommand_with_save_report(

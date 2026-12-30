@@ -125,6 +125,16 @@ body {
   flex-wrap: wrap;
 }
 
+.api-key-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.api-key-group .input-compact {
+  width: 150px;
+}
+
 .layer-chip {
   font-family: var(--font-mono);
   font-size: 11px;

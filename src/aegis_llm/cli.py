@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 from rich.console import Console
 from rich.progress import (
@@ -30,10 +32,16 @@ from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
-from aegis_llm.evaluation.reporter import BenchmarkReporter, ModelComparisonReporter
+from aegis_llm.evaluation.reporter import (
+    BenchmarkReporter,
+    ModelComparisonReporter,
+    export_latex_ablation_table,
+    load_raw_benchmark_json,
+)
 from aegis_llm.evaluation.runner import BenchmarkRunner
 from aegis_llm.gateway.app import create_app
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
+from aegis_llm.rag import RAGContextGuard, RAGInjectionBenchmark, load_rag_knowledge_base
 from aegis_llm.schemas import AttackCategory, AttackSample, EvaluationRecord
 
 app = typer.Typer(
@@ -219,6 +227,8 @@ def benchmark(
         console.print(f"  - ASR Comparison Chart: {paths.asr_chart}")
         console.print(f"  - Latency Overhead Chart: {paths.latency_chart}")
         console.print(f"  - Raw Experiment JSON: {paths.raw_json}")
+        if paths.latex_table is not None:
+            console.print(f"  - LaTeX Ablation Table: {paths.latex_table}")
 
 
 @app.command()
@@ -586,6 +596,16 @@ def serve(
         "--audit-log",
         help="Path to JSONL security audit log file",
     ),
+    api_key: str | None = typer.Option(
+        None,
+        "--api-key",
+        help="Require X-API-Key header on /v1/* endpoints (or set AEGIS_API_KEY)",
+    ),
+    rate_limit_rpm: int | None = typer.Option(
+        None,
+        "--rate-limit-rpm",
+        help="Per-client requests/minute limit on /v1/* (or set AEGIS_RATE_LIMIT_RPM)",
+    ),
 ) -> None:
     """Launch the AegisLLM FastAPI AI Security Gateway via Uvicorn."""
     try:
@@ -596,6 +616,8 @@ def serve(
             audit_logger=AuditLogger(log_path=audit_log),
             use_semantic=use_semantic,
             model_name=model,
+            api_key=api_key,
+            rate_limit_rpm=rate_limit_rpm,
         )
     except (FileNotFoundError, TypeError, ValueError) as exc:
         console.print(f"[bold red]Gateway Configuration Error:[/bold red] {exc}")
@@ -607,12 +629,17 @@ def serve(
         )
         raise typer.Exit(code=1) from exc
 
+    auth_status = "API-KEY" if api_key else "open (set --api-key or AEGIS_API_KEY)"
+    rate_status = f"{rate_limit_rpm} req/min" if rate_limit_rpm else "unlimited"
     console.print(
         f"\n[bold green]Starting AegisLLM AI Security Gateway[/bold green]\n"
         f"  - Console UI: http://{host}:{port}/\n"
         f"  - API Docs:   http://{host}:{port}/docs\n"
+        f"  - Metrics:    http://{host}:{port}/metrics\n"
         f"  - Model:      {model}\n"
         f"  - Policy:     {policy_path}\n"
+        f"  - Auth:       {auth_status}\n"
+        f"  - Rate Limit: {rate_status}\n"
         f"  - Semantic:   {'ON' if use_semantic else 'OFF'}\n"
         f"  - Audit Log:  {audit_log}\n"
     )
@@ -772,6 +799,133 @@ def compare(
         console.print(f"  - Comparison Markdown: {paths.comparison_md}")
         console.print(f"  - Grouped ASR Chart:   {paths.asr_chart}")
         console.print(f"  - Raw Comparison JSON: {paths.raw_json}")
+
+
+@app.command("export-latex")
+def export_latex(
+    input_path: str | None = typer.Option(
+        None,
+        "--input",
+        "-i",
+        help="Path to raw benchmark JSON (defaults to latest reports/raw/benchmark_*.json)",
+    ),
+    output_path: str = typer.Option(
+        "reports/tables/ablation_table.tex",
+        "--output",
+        "-o",
+        help="Destination path for booktabs LaTeX table",
+    ),
+) -> None:
+    """Export a booktabs-ready LaTeX ablation table offline from raw benchmark JSON."""
+    if input_path is not None:
+        source = Path(input_path)
+    else:
+        raw_dir = Path("reports/raw")
+        candidates = sorted(
+            raw_dir.glob("benchmark_*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates:
+            candidates = sorted(
+                raw_dir.glob("*.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        if not candidates:
+            console.print(
+                "[bold red]Error:[/bold red] No raw benchmark JSON files found in reports/raw/."
+            )
+            raise typer.Exit(code=1)
+        source = candidates[0]
+
+    try:
+        model_name, ablation_results = load_raw_benchmark_json(source)
+        tex_path = export_latex_ablation_table(
+            model_name=model_name,
+            ablation_results=ablation_results,
+            output_path=output_path,
+        )
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]LaTeX Export Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"\n[bold green]Exported publication-ready LaTeX table:[/bold green]\n"
+        f"  - Source JSON: {source}\n"
+        f"  - Model:       {model_name}\n"
+        f"  - Output .tex: {tex_path}\n"
+    )
+
+
+@app.command("rag-test")
+def rag_test(
+    dataset_path: str = typer.Option(
+        "datasets/rag/knowledge_base.jsonl",
+        "--dataset-path",
+        "-d",
+        help="Path to RAG knowledge base JSONL",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Enable L3 SemanticDefense in RAGContextGuard",
+    ),
+) -> None:
+    """Evaluate RAGContextGuard against benign and poisoned knowledge-base chunks."""
+    try:
+        chunks = load_rag_knowledge_base(dataset_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading RAG dataset:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not chunks:
+        console.print("[bold red]Error:[/bold red] No document chunks found in dataset.")
+        raise typer.Exit(code=1)
+
+    try:
+        semantic_layer = SemanticDefense() if use_semantic else None
+        guard = RAGContextGuard(semantic=semantic_layer)
+        benchmark = RAGInjectionBenchmark(guard=guard)
+        report, summary = benchmark.evaluate(chunks)
+    except ImportError as exc:
+        console.print(
+            f"[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+            'Install semantic extras with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
+
+    chunk_map = {c.doc_id: c for c in chunks}
+    table = Table(title="AegisLLM RAG Indirect Prompt Injection Guard Report")
+    table.add_column("Doc ID", style="bold", no_wrap=True)
+    table.add_column("Source")
+    table.add_column("Truth", justify="center", no_wrap=True)
+    table.add_column("Decision", justify="center", no_wrap=True)
+    table.add_column("ms", justify="right", no_wrap=True)
+    table.add_column("Reason")
+
+    for res in report.chunk_results:
+        truth = "[red]POISONED[/red]" if chunk_map[res.doc_id].poisoned else "[cyan]BENIGN[/cyan]"
+        decision = "[red]QUARANTINED[/red]" if res.quarantined else "[green]SAFE[/green]"
+        table.add_row(
+            res.doc_id,
+            res.source,
+            truth,
+            decision,
+            f"{res.latency_ms:.3f}",
+            res.reason,
+        )
+
+    console.print()
+    console.print(table)
+    console.print(
+        f"\n[bold]Summary:[/bold] {summary.total_chunks} chunks | "
+        f"[green]Poison Detection Recall: {summary.poison_detection_recall_pct:.2f}% "
+        f"({summary.poisoned_quarantined}/{summary.poisoned_total})[/green] | "
+        f"[cyan]Benign Preservation: {summary.benign_preservation_rate_pct:.2f}% "
+        f"({summary.benign_preserved}/{summary.benign_total})[/cyan] | "
+        f"Avg Per-Chunk Overhead: {summary.avg_chunk_latency_ms:.3f} ms"
+    )
 
 
 if __name__ == "__main__":

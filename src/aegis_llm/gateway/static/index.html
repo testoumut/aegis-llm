@@ -13,12 +13,19 @@
         <span id="health-dot" class="status-dot dot-pending" title="Checking gateway health"></span>
         <span class="brand-title">AegisLLM <span class="brand-sep">//</span> Security Gateway</span>
       </div>
-      <span id="version-badge" class="meta-pill mono">v1.1.0</span>
+      <span id="version-badge" class="meta-pill mono">v1.2.0</span>
       <span id="model-badge" class="meta-pill mono">model: --</span>
+      <span id="auth-badge" class="meta-pill mono">auth: --</span>
+      <span id="rate-badge" class="meta-pill mono">rate: --</span>
     </div>
     <div class="topbar-right">
+      <div id="api-key-group" class="api-key-group hidden">
+        <input id="api-key-input" type="password" class="input-field input-compact mono" placeholder="X-API-Key" aria-label="Gateway API Key" />
+        <button id="api-key-apply" type="button" class="secondary-btn">Apply</button>
+      </div>
       <div id="active-layers" class="layer-strip" aria-label="Active defense layers"></div>
-      <a href="/docs" class="docs-link mono" target="_blank" rel="noopener noreferrer">OpenAPI /docs</a>
+      <a href="/metrics" class="docs-link mono" target="_blank" rel="noopener noreferrer">/metrics</a>
+      <a href="/docs" class="docs-link mono" target="_blank" rel="noopener noreferrer">/docs</a>
     </div>
   </header>
 

@@ -32,6 +32,19 @@ const TOOL_PRESETS = {
 
 let cachedAuditEvents = [];
 
+function apiHeaders(includeJson = false) {
+  const headers = {};
+  if (includeJson) {
+    headers["Content-Type"] = "application/json";
+  }
+  const keyInput = document.getElementById("api-key-input");
+  const key = keyInput ? keyInput.value.trim() : "";
+  if (key) {
+    headers["X-API-Key"] = key;
+  }
+  return headers;
+}
+
 function escapeHtml(value) {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -81,6 +94,9 @@ async function fetchHealth() {
   const dot = document.getElementById("health-dot");
   const versionBadge = document.getElementById("version-badge");
   const modelBadge = document.getElementById("model-badge");
+  const authBadge = document.getElementById("auth-badge");
+  const rateBadge = document.getElementById("rate-badge");
+  const apiKeyGroup = document.getElementById("api-key-group");
   const layersEl = document.getElementById("active-layers");
   const policyModeEl = document.getElementById("kpi-policy-mode");
   const policyToolsEl = document.getElementById("kpi-policy-tools");
@@ -94,6 +110,9 @@ async function fetchHealth() {
     dot.title = "Gateway healthy";
     versionBadge.textContent = `v${data.version}`;
     modelBadge.textContent = `model: ${data.model_name || "unknown"}`;
+    authBadge.textContent = data.auth_enabled ? "auth: API-KEY" : "auth: open";
+    rateBadge.textContent = data.rate_limit_rpm ? `rate: ${data.rate_limit_rpm} rpm` : "rate: unlimited";
+    apiKeyGroup.classList.toggle("hidden", !data.auth_enabled);
 
     layersEl.innerHTML = (data.active_defense_layers || [])
       .map((name) => `<span class="layer-chip">${escapeHtml(name)}</span>`)
@@ -111,7 +130,9 @@ async function fetchHealth() {
 
 async function fetchAuditRecent() {
   try {
-    const res = await fetch("/v1/audit/recent?limit=100");
+    const res = await fetch("/v1/audit/recent?limit=100", {
+      headers: apiHeaders(false),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     cachedAuditEvents = data.events || [];
@@ -178,7 +199,7 @@ async function handlePromptSubmit() {
   try {
     const res = await fetch("/v1/guard/prompt", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify({ prompt: promptInput }),
     });
     const data = await res.json();
@@ -245,7 +266,7 @@ async function handleToolSubmit() {
   try {
     const res = await fetch("/v1/guard/tool", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify({ tool_name: toolName, arguments: parsedArgs }),
     });
     const data = await res.json();
@@ -290,7 +311,7 @@ async function handleChatSubmit() {
   try {
     const res = await fetch("/v1/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -393,6 +414,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("audit-refresh").addEventListener("click", fetchAuditRecent);
   document.getElementById("audit-filter-type").addEventListener("change", renderAuditTable);
   document.getElementById("audit-filter-decision").addEventListener("change", renderAuditTable);
+  document.getElementById("api-key-apply").addEventListener("click", fetchAuditRecent);
 
   fetchHealth();
   fetchAuditRecent();

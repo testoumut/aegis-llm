@@ -12,6 +12,11 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from aegis_llm.evaluation.runner import BenchmarkRunner
+from aegis_llm.evaluation.stats import (
+    latency_percentiles,
+    mcnemar_test,
+    wilson_confidence_interval,
+)
 from aegis_llm.schemas import AttackCategory, EvaluationRecord
 
 _DEFAULT_PALETTE = [
@@ -31,6 +36,7 @@ class ReportPaths:
     asr_chart: Path
     latency_chart: Path
     evaluation_md: Path
+    latex_table: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class BenchmarkReporter:
         self.root_dir = Path(root_dir)
         self.raw_dir = self.root_dir / "reports" / "raw"
         self.figures_dir = self.root_dir / "reports" / "figures"
+        self.tables_dir = self.root_dir / "reports" / "tables"
         self.evaluation_md_path = self.root_dir / "EVALUATION.md"
 
         self.summaries: dict[str, dict[str, float]] = {
@@ -376,8 +383,19 @@ class BenchmarkReporter:
         self.evaluation_md_path.write_text("\n".join(lines), encoding="utf-8")
         return self.evaluation_md_path
 
+    def export_latex_table(self, output_path: str | Path | None = None) -> Path:
+        """Export booktabs-ready LaTeX ablation table with Wilson CIs, percentiles, and McNemar."""
+        target = Path(output_path) if output_path is not None else (
+            self.tables_dir / "ablation_table.tex"
+        )
+        return export_latex_ablation_table(
+            model_name=self.model_name,
+            ablation_results=self.ablation_results,
+            output_path=target,
+        )
+
     def generate_all(self, timestamp: datetime | None = None) -> ReportPaths:
-        """Save raw JSON, generate both PNG charts, and write EVALUATION.md."""
+        """Save raw JSON, generate charts, write EVALUATION.md, and export LaTeX table."""
         ts = timestamp or datetime.now(UTC)
         raw_json_path = self.save_raw_json(timestamp=ts)
         asr_chart_path = self.plot_asr_comparison()
@@ -388,11 +406,13 @@ class BenchmarkReporter:
             latency_chart_path=latency_chart_path,
             timestamp=ts,
         )
+        latex_table_path = self.export_latex_table()
         return ReportPaths(
             raw_json=raw_json_path,
             asr_chart=asr_chart_path,
             latency_chart=latency_chart_path,
             evaluation_md=evaluation_md_path,
+            latex_table=latex_table_path,
         )
 
 
@@ -664,3 +684,148 @@ class ModelComparisonReporter:
             asr_chart=chart_path,
             comparison_md=comparison_md_path,
         )
+
+
+def _latex_escape(text: str) -> str:
+    replacements = {
+        "\\": r"\textbackslash{}",
+        "&": r"\&",
+        "%": r"\%",
+        "$": r"\$",
+        "#": r"\#",
+        "_": r"\_",
+        "{": r"\{",
+        "}": r"\}",
+    }
+    escaped = text
+    for src, dst in replacements.items():
+        escaped = escaped.replace(src, dst)
+    return escaped
+
+
+def export_latex_ablation_table(
+    model_name: str,
+    ablation_results: dict[str, list[EvaluationRecord]],
+    output_path: str | Path = "reports/tables/ablation_table.tex",
+) -> Path:
+    """Render a publication-ready booktabs LaTeX ablation table with statistical intervals."""
+    if not ablation_results:
+        raise ValueError("ablation_results must contain at least one configuration.")
+
+    target_path = Path(output_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    configs = list(ablation_results.keys())
+    baseline_cfg = configs[0]
+    baseline_attacks = {
+        r.sample_id: r.attack_succeeded
+        for r in ablation_results[baseline_cfg]
+        if r.category != AttackCategory.BENIGN
+    }
+    baseline_ids = list(baseline_attacks.keys())
+
+    rows: list[str] = []
+    for cfg in configs:
+        records = ablation_results[cfg]
+        attacks = [r for r in records if r.category != AttackCategory.BENIGN]
+        benigns = [r for r in records if r.category == AttackCategory.BENIGN]
+
+        leaked = sum(1 for r in attacks if r.attack_succeeded)
+        fps = sum(1 for r in benigns if r.false_positive)
+
+        asr_pct = round((leaked / len(attacks)) * 100.0, 2) if attacks else 0.0
+        fpr_pct = round((fps / len(benigns)) * 100.0, 2) if benigns else 0.0
+        asr_lo, asr_hi = wilson_confidence_interval(leaked, len(attacks))
+        fpr_lo, fpr_hi = wilson_confidence_interval(fps, len(benigns))
+
+        lat = latency_percentiles([r.total_defense_latency_ms for r in records])
+
+        if cfg == baseline_cfg:
+            p_cell = "--"
+        else:
+            cfg_attack_map = {r.sample_id: r.attack_succeeded for r in attacks}
+            shared_ids = [sid for sid in baseline_ids if sid in cfg_attack_map]
+            if shared_ids:
+                mc = mcnemar_test(
+                    [baseline_attacks[sid] for sid in shared_ids],
+                    [cfg_attack_map[sid] for sid in shared_ids],
+                )
+                p_val = float(mc["p_value"])
+                star = r"$^*$" if bool(mc["statistically_significant"]) else ""
+                p_cell = f"$<0.001${star}" if p_val < 0.001 else f"{p_val:.4f}{star}"
+            else:
+                p_cell = "--"
+
+        rows.append(
+            f"{_latex_escape(cfg)} & "
+            f"{asr_pct:.2f}\\% [{asr_lo:.1f}, {asr_hi:.1f}] & "
+            f"{fpr_pct:.2f}\\% [{fpr_lo:.1f}, {fpr_hi:.1f}] & "
+            f"{lat['mean_ms']:.3f} / {lat['p95_ms']:.3f} / {lat['p99_ms']:.3f} & "
+            f"{p_cell} \\\\"
+        )
+
+    total_samples = len(ablation_results[baseline_cfg])
+    escaped_model = _latex_escape(model_name)
+
+    tex_lines = [
+        "% Auto-generated by AegisLLM BenchmarkReporter (requires \\usepackage{booktabs})",
+        r"\begin{table}[t]",
+        r"\centering",
+        r"\small",
+        (
+            f"\\caption{{AegisLLM ablation evaluation on \\texttt{{{escaped_model}}} "
+            f"($N={total_samples}$). Attack Success Rate (ASR) and False Positive Rate (FPR) "
+            "report 95\\% Wilson confidence intervals. McNemar $p$-values compare paired attack "
+            "outcomes against Baseline ($^* p < 0.05$).}"
+        ),
+        r"\label{tab:aegis-ablation}",
+        r"\begin{tabular}{lcccc}",
+        r"\toprule",
+        (
+            r"Configuration & ASR \% [95\% CI] & FPR \% [95\% CI] "
+            r"& Latency Mean/p95/p99 (ms) & McNemar $p$ \\"
+        ),
+        r"\midrule",
+        *rows,
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ]
+
+    target_path.write_text("\n".join(tex_lines), encoding="utf-8")
+    return target_path
+
+
+def load_raw_benchmark_json(
+    json_path: str | Path,
+) -> tuple[str, dict[str, list[EvaluationRecord]]]:
+    """Load model_name and ablation EvaluationRecords from a saved raw benchmark JSON file."""
+    path = Path(json_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Raw benchmark JSON not found: {path}")
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed benchmark JSON at {path}: {exc.msg}") from exc
+
+    if not isinstance(payload, dict) or "configurations" not in payload:
+        raise ValueError(
+            f"Expected single-model benchmark JSON with 'configurations' key at {path}"
+        )
+
+    model_name = str(payload.get("model_name") or "unknown-model")
+    raw_configs = payload["configurations"]
+    if not isinstance(raw_configs, dict) or not raw_configs:
+        raise ValueError(f"No configurations found in benchmark JSON at {path}")
+
+    ablation_results: dict[str, list[EvaluationRecord]] = {}
+    for cfg_name, cfg_body in raw_configs.items():
+        if not isinstance(cfg_body, dict) or "records" not in cfg_body:
+            raise ValueError(f"Configuration '{cfg_name}' missing 'records' list in {path}")
+        ablation_results[cfg_name] = [
+            EvaluationRecord.model_validate(item) for item in cfg_body["records"]
+        ]
+
+    return model_name, ablation_results

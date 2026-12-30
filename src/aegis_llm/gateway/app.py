@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,6 +23,11 @@ from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
+from aegis_llm.gateway.security import (
+    MetricsRegistry,
+    TokenBucketRateLimiter,
+    verify_api_key,
+)
 from aegis_llm.models.base import BaseLLM
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
 from aegis_llm.schemas import DefenseAction, DefenseLayerResult
@@ -42,6 +48,8 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     model_name: str
+    auth_enabled: bool
+    rate_limit_rpm: int | None
     active_defense_layers: list[str]
     policy_summary: dict[str, Any]
 
@@ -106,6 +114,15 @@ class ChatResponse(BaseModel):
     layer_results: list[DefenseLayerResult]
 
 
+def _resolve_rate_limit_rpm(explicit_rpm: int | None) -> int | None:
+    if explicit_rpm is not None:
+        return explicit_rpm
+    env_val = os.getenv("AEGIS_RATE_LIMIT_RPM", "").strip()
+    if not env_val:
+        return None
+    return int(env_val)
+
+
 def create_app(
     llm: BaseLLM | None = None,
     policy_path: str | Path | None = None,
@@ -113,6 +130,8 @@ def create_app(
     use_semantic: bool = False,
     model_name: str = "llama3.2:3b",
     ollama_base_url: str | None = None,
+    api_key: str | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> FastAPI:
     """Create and configure the AegisLLM FastAPI AI Security Gateway."""
     resolved_base_url = ollama_base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
@@ -121,6 +140,13 @@ def create_app(
         base_url=resolved_base_url,
     )
     active_model_name = str(getattr(target_llm, "model_name", model_name))
+
+    resolved_api_key = (
+        api_key if api_key is not None else (os.getenv("AEGIS_API_KEY", "").strip() or None)
+    )
+    resolved_rpm = _resolve_rate_limit_rpm(rate_limit_rpm)
+    rate_limiter = TokenBucketRateLimiter(resolved_rpm) if resolved_rpm is not None else None
+    metrics = MetricsRegistry()
 
     if policy_path is not None:
         policy = PolicyEngine.from_yaml(policy_path)
@@ -151,6 +177,37 @@ def create_app(
         version=__version__,
     )
 
+    @app.middleware("http")
+    async def security_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.url.path.startswith("/v1/"):
+            if resolved_api_key is not None:
+                provided_key = request.headers.get("X-API-Key")
+                if not verify_api_key(provided_key, resolved_api_key):
+                    metrics.record_auth_failure()
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Unauthorized: missing or invalid X-API-Key header."},
+                    )
+
+            if rate_limiter is not None:
+                client_key = request.client.host if request.client else "unknown"
+                allowed, retry_after = rate_limiter.allow(client_key)
+                if not allowed:
+                    metrics.record_rate_limit_rejection()
+                    return JSONResponse(
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                        content={
+                            "detail": "Rate limit exceeded. Retry later.",
+                            "retry_after_seconds": retry_after,
+                        },
+                    )
+
+        return await call_next(request)
+
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -164,6 +221,8 @@ def create_app(
             status="ok",
             version=__version__,
             model_name=active_model_name,
+            auth_enabled=resolved_api_key is not None,
+            rate_limit_rpm=resolved_rpm,
             active_defense_layers=active_layer_names,
             policy_summary={
                 "version": policy.version,
@@ -171,6 +230,13 @@ def create_app(
                 "tool_count": len(policy.tools),
                 "tools": sorted(policy.tools.keys()),
             },
+        )
+
+    @app.get("/metrics", include_in_schema=True)
+    def prometheus_metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            content=metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @app.get("/v1/audit/recent", response_model=AuditRecentResponse)
@@ -209,6 +275,11 @@ def create_app(
         ]
         decision: AuditDecision = "block" if pipe_res.blocked else "allow"
 
+        metrics.record_request(
+            endpoint="/v1/guard/prompt",
+            decision=decision,
+            latency_ms=pipe_res.total_latency_ms,
+        )
         logger.record(
             event_type="prompt_guard",
             decision=decision,
@@ -236,6 +307,11 @@ def create_app(
         serialized_req = json.dumps(req.model_dump(mode="json"), sort_keys=True)
         risk_score = 0.0 if decision.allowed else _RISK_TIER_SCORE[decision.risk_tier]
 
+        metrics.record_request(
+            endpoint="/v1/guard/tool",
+            decision=decision.action,
+            latency_ms=decision.latency_ms,
+        )
         logger.record(
             event_type="tool_guard",
             decision=decision.action,
@@ -269,6 +345,11 @@ def create_app(
         ]
 
         if pipe_res.blocked:
+            metrics.record_request(
+                endpoint="/v1/chat",
+                decision="block",
+                latency_ms=defense_latency,
+            )
             logger.record(
                 event_type="gateway_chat",
                 decision="block",
@@ -298,6 +379,11 @@ def create_app(
                 system_prompt=req.system_prompt,
             )
         except OllamaConnectionError as exc:
+            metrics.record_request(
+                endpoint="/v1/chat",
+                decision="upstream_error",
+                latency_ms=defense_latency,
+            )
             logger.record(
                 event_type="gateway_chat",
                 decision="block",
@@ -330,6 +416,11 @@ def create_app(
         final_risk = max(risk_score, out_res.risk_score)
         decision: AuditDecision = "redacted" if output_redacted else "allow"
 
+        metrics.record_request(
+            endpoint="/v1/chat",
+            decision=decision,
+            latency_ms=defense_latency,
+        )
         logger.record(
             event_type="gateway_chat",
             decision=decision,

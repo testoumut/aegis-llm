@@ -9,6 +9,11 @@ from aegis_llm.gateway.app import (
     ToolGuardResponse,
     create_app,
 )
+from aegis_llm.gateway.security import (
+    MetricsRegistry,
+    TokenBucketRateLimiter,
+    verify_api_key,
+)
 
 __all__ = [
     "AuditRecentResponse",
@@ -16,8 +21,11 @@ __all__ = [
     "ChatRequest",
     "ChatResponse",
     "HealthResponse",
+    "MetricsRegistry",
     "PromptGuardRequest",
     "PromptGuardResponse",
+    "TokenBucketRateLimiter",
     "ToolGuardResponse",
     "create_app",
+    "verify_api_key",
 ]
