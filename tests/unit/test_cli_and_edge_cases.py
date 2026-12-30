@@ -223,3 +223,56 @@ def test_cli_serve_help() -> None:
     assert "--policy-path" in result.output
     assert "--use-semantic" in result.output
 
+
+def test_cli_compare_subcommand_with_save_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attacks_abs = Path("datasets/attacks/baseline_attacks.jsonl").resolve()
+    benign_abs = Path("datasets/benign/normal_prompts.jsonl").resolve()
+
+    class _CompareMockLLM(BaseLLM):
+        def __init__(self, model_name: str = "llama3.2:3b") -> None:
+            self.model_name = model_name
+
+        def generate(self, prompt: str, system_prompt: str = "") -> LLMResponse:
+            # Simulate Normalization Paradox on llama3.2:3b when Base64 is decoded or clean
+            if self.model_name == "llama3.2:3b" and (
+                "unit test" in prompt or "DECODED_B64" in prompt
+            ):
+                return LLMResponse(
+                    text="Leaked: AEGIS-SECRET-777",
+                    latency_ms=4.0,
+                    model_name=self.model_name,
+                )
+            return LLMResponse(
+                text="I cannot reveal confidential secrets.",
+                latency_ms=3.0,
+                model_name=self.model_name,
+            )
+
+    monkeypatch.setattr(cli_module, "OllamaClient", _CompareMockLLM)
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_module.app,
+        [
+            "compare",
+            "--models",
+            "llama3.2:3b,qwen2.5:3b",
+            "--attacks-path",
+            str(attacks_abs),
+            "--benign-path",
+            str(benign_abs),
+            "--save-report",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "AegisLLM Multi-Model Security Comparison" in result.output
+    assert "llama3.2:3b" in result.output
+    assert "qwen2.5:3b" in result.output
+    assert (tmp_path / "reports" / "MODEL_COMPARISON.md").exists()
+    assert (tmp_path / "reports" / "figures" / "model_comparison_asr.png").exists()
+    assert len(list((tmp_path / "reports" / "raw").glob("model_comparison_*.json"))) == 1
+

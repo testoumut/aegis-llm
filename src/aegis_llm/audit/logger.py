@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import threading
@@ -8,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 AuditEventType = Literal["prompt_guard", "tool_guard", "gateway_chat"]
 AuditDecision = Literal["allow", "block", "require_approval", "redacted"]
@@ -109,3 +110,26 @@ class AuditLogger:
                     continue
                 events.append(AuditEvent.model_validate(json.loads(line)))
         return events
+
+    def read_recent(self, limit: int = 50) -> list[AuditEvent]:
+        """Return the newest valid AuditEvents in reverse chronological order."""
+        if limit <= 0 or not self.log_path.exists():
+            return []
+        events: list[AuditEvent] = []
+        with self._lock, self.log_path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                with contextlib.suppress(
+                    json.JSONDecodeError,
+                    ValidationError,
+                    TypeError,
+                    ValueError,
+                ):
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        events.append(AuditEvent.model_validate(parsed))
+        if not events:
+            return []
+        return list(reversed(events[-limit:]))

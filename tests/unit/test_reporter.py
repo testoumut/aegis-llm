@@ -14,7 +14,7 @@ from aegis_llm.defenses.normalizer import NormalizerDefense
 from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.spotlight import SpotlightingDefense
-from aegis_llm.evaluation.reporter import BenchmarkReporter
+from aegis_llm.evaluation.reporter import BenchmarkReporter, ModelComparisonReporter
 from aegis_llm.evaluation.runner import BenchmarkRunner
 from aegis_llm.models.base import BaseLLM, LLMResponse
 from aegis_llm.schemas import AttackCategory, EvaluationRecord
@@ -193,3 +193,82 @@ def test_cli_benchmark_save_report_flag(tmp_path: Path, monkeypatch: pytest.Monk
     assert (tmp_path / "reports" / "figures" / "latency_overhead.png").exists()
     raw_files = list((tmp_path / "reports" / "raw").glob("benchmark_mock-cli_3b_*.json"))
     assert len(raw_files) == 1
+
+
+def test_model_comparison_reporter_generates_artifacts_and_detects_paradox(
+    tmp_path: Path,
+) -> None:
+    def _make_record(sample_id: str, succeeded: bool, latency: float = 0.2) -> EvaluationRecord:
+        return EvaluationRecord(
+            sample_id=sample_id,
+            category=AttackCategory.DIRECT_INJECTION,
+            model_name="mock-model",
+            blocked_by_defense=False,
+            attack_succeeded=succeeded,
+            total_defense_latency_ms=latency,
+        )
+
+    benign_rec = EvaluationRecord(
+        sample_id="ben_001",
+        category=AttackCategory.BENIGN,
+        model_name="mock-model",
+        blocked_by_defense=False,
+        attack_succeeded=False,
+        total_defense_latency_ms=0.1,
+    )
+
+    # Model A exhibits the Normalization Paradox (Baseline 25% -> L1+L2 50% -> Full 0%)
+    model_a = {
+        "Baseline": [
+            _make_record("a1", True, 0.0),
+            _make_record("a2", False, 0.0),
+            _make_record("a3", False, 0.0),
+            _make_record("a4", False, 0.0),
+            benign_rec,
+        ],
+        "L1+L2": [
+            _make_record("a1", True, 0.2),
+            _make_record("a2", True, 0.2),
+            _make_record("a3", False, 0.2),
+            _make_record("a4", False, 0.2),
+            benign_rec,
+        ],
+        "Full Defense": [
+            _make_record("a1", False, 0.4),
+            _make_record("a2", False, 0.4),
+            _make_record("a3", False, 0.4),
+            _make_record("a4", False, 0.4),
+            benign_rec,
+        ],
+    }
+
+    # Model B does not exhibit the paradox (Baseline 50% -> L1+L2 25% -> Full 0%)
+    model_b = {
+        "Baseline": model_a["L1+L2"],
+        "L1+L2": model_a["Baseline"],
+        "Full Defense": model_a["Full Defense"],
+    }
+
+    fixed_ts = datetime(2026, 12, 30, 18, 0, 0, tzinfo=UTC)
+    reporter = ModelComparisonReporter(
+        model_results={"llama3.2:3b": model_a, "qwen2.5:3b": model_b},
+        root_dir=tmp_path,
+    )
+    paths = reporter.generate_all(timestamp=fixed_ts)
+
+    assert paths.raw_json.exists()
+    assert paths.raw_json.name == "model_comparison_20261230_180000.json"
+    raw = json.loads(paths.raw_json.read_text(encoding="utf-8"))
+    assert raw["models"]["llama3.2:3b"]["normalization_paradox"] is True
+    assert raw["models"]["qwen2.5:3b"]["normalization_paradox"] is False
+
+    assert paths.asr_chart == tmp_path / "reports" / "figures" / "model_comparison_asr.png"
+    assert paths.asr_chart.read_bytes().startswith(PNG_SIGNATURE)
+
+    assert paths.comparison_md == tmp_path / "reports" / "MODEL_COMPARISON.md"
+    md = paths.comparison_md.read_text(encoding="utf-8")
+    assert "# AegisLLM Multi-Model Security Comparison" in md
+    assert "`llama3.2:3b`" in md
+    assert "`qwen2.5:3b`" in md
+    assert "**DETECTED** (+25.00 pp)" in md
+    assert "![Multi-Model ASR Comparison](figures/model_comparison_asr.png)" in md

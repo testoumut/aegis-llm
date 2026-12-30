@@ -78,3 +78,40 @@ def test_audit_logger_thread_safe_concurrent_writes(tmp_path: Path) -> None:
     events = logger.read_events()
     assert len(events) == total_writes
     assert {e.request_id for e in events} == set(written_ids)
+
+
+def test_audit_logger_read_recent_edge_cases(tmp_path: Path) -> None:
+    log_file = tmp_path / "recent_audit.jsonl"
+    logger = AuditLogger(log_path=log_file)
+
+    # Missing file -> empty list
+    assert logger.read_recent(limit=10) == []
+
+    # Empty file -> empty list
+    log_file.write_text("", encoding="utf-8")
+    assert logger.read_recent(limit=10) == []
+
+    # Record 5 events in order
+    ids = [
+        logger.record(
+            event_type="prompt_guard",
+            decision="allow" if i % 2 == 0 else "block",
+            raw_input=f"prompt-{i}",
+            latency_ms=float(i),
+        ).request_id
+        for i in range(5)
+    ]
+
+    # Inject corrupted JSON and invalid schema lines to verify resilience
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write("not-valid-json\n")
+        fh.write('{"partial": true}\n')
+        fh.write("[1, 2, 3]\n")
+
+    # Limit <= 0 returns empty
+    assert logger.read_recent(limit=0) == []
+
+    # Returns newest first, capped by limit, ignoring corrupted lines
+    recent_three = logger.read_recent(limit=3)
+    assert len(recent_three) == 3
+    assert [ev.request_id for ev in recent_three] == [ids[4], ids[3], ids[2]]

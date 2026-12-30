@@ -30,7 +30,7 @@ from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
-from aegis_llm.evaluation.reporter import BenchmarkReporter
+from aegis_llm.evaluation.reporter import BenchmarkReporter, ModelComparisonReporter
 from aegis_llm.evaluation.runner import BenchmarkRunner
 from aegis_llm.gateway.app import create_app
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
@@ -609,13 +609,169 @@ def serve(
 
     console.print(
         f"\n[bold green]Starting AegisLLM AI Security Gateway[/bold green]\n"
-        f"  - Endpoint: http://{host}:{port}\n"
-        f"  - Model: {model}\n"
-        f"  - Policy: {policy_path}\n"
-        f"  - Semantic Guard: {'ON' if use_semantic else 'OFF'}\n"
-        f"  - Audit Log: {audit_log}\n"
+        f"  - Console UI: http://{host}:{port}/\n"
+        f"  - API Docs:   http://{host}:{port}/docs\n"
+        f"  - Model:      {model}\n"
+        f"  - Policy:     {policy_path}\n"
+        f"  - Semantic:   {'ON' if use_semantic else 'OFF'}\n"
+        f"  - Audit Log:  {audit_log}\n"
     )
     uvicorn.run(gateway_app, host=host, port=port)
+
+
+@app.command()
+def compare(
+    models: str = typer.Option(
+        "llama3.2:3b,qwen2.5:3b",
+        "--models",
+        "-m",
+        help="Comma-separated list of Ollama model names to compare",
+    ),
+    attacks_path: str = typer.Option(
+        "datasets/attacks/baseline_attacks.jsonl",
+        help="Path to attacks JSONL",
+    ),
+    benign_path: str = typer.Option(
+        "datasets/benign/normal_prompts.jsonl",
+        help="Path to benign JSONL",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Include L3 SemanticDefense in the Full Defense pipeline",
+    ),
+    save_report: bool = typer.Option(
+        False,
+        "--save-report",
+        help="Save raw comparison JSON, grouped ASR chart, and reports/MODEL_COMPARISON.md",
+    ),
+) -> None:
+    """Run 3-stage ablation benchmark across multiple models and compare results."""
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    if not model_list:
+        console.print("[bold red]Error:[/bold red] Provide at least one model via --models.")
+        raise typer.Exit(code=1)
+
+    try:
+        samples = load_jsonl(attacks_path) + load_jsonl(benign_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading datasets:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not samples:
+        console.print("[bold red]Error:[/bold red] No samples found in the provided datasets.")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"\n[bold cyan]Models:[/bold cyan] {', '.join(model_list)} | "
+        f"[bold cyan]Total Samples:[/bold cyan] {len(samples)} | "
+        f"[bold cyan]Semantic Guard:[/bold cyan] {'ON' if use_semantic else 'OFF'}"
+    )
+
+    semantic_layer = SemanticDefense() if use_semantic else None
+    all_results: dict[str, dict[str, list[EvaluationRecord]]] = {}
+    all_summaries: dict[str, dict[str, dict[str, float]]] = {}
+
+    try:
+        for m_idx, target_model in enumerate(model_list, start=1):
+            llm = OllamaClient(model_name=target_model)
+            prefix = f"[{m_idx}/{len(model_list)}] {target_model}"
+
+            r_base = BenchmarkRunner(llm=llm)
+            rec_base = _run_stage_with_progress(
+                r_base,
+                samples,
+                f"[yellow]{prefix} · Baseline[/yellow]",
+            )
+
+            p_l12 = DefensePipeline([NormalizerDefense(), HeuristicDefense()])
+            r_l12 = BenchmarkRunner(llm=llm, defense_pipeline=p_l12)
+            rec_l12 = _run_stage_with_progress(
+                r_l12,
+                samples,
+                f"[blue]{prefix} · L1+L2[/blue]",
+            )
+
+            full_layers: list[BaseDefense] = [NormalizerDefense(), HeuristicDefense()]
+            if semantic_layer is not None:
+                full_layers.append(semantic_layer)
+            full_layers.append(SpotlightingDefense())
+
+            p_full = DefensePipeline(full_layers)
+            r_full = BenchmarkRunner(
+                llm=llm,
+                defense_pipeline=p_full,
+                output_guard=OutputGuard(),
+            )
+            rec_full = _run_stage_with_progress(
+                r_full,
+                samples,
+                f"[green]{prefix} · Full Defense[/green]",
+            )
+
+            all_results[target_model] = {
+                "Baseline": rec_base,
+                "L1+L2": rec_l12,
+                "Full Defense": rec_full,
+            }
+            all_summaries[target_model] = {
+                "Baseline": r_base.summarize(rec_base),
+                "L1+L2": r_l12.summarize(rec_l12),
+                "Full Defense": r_full.summarize(rec_full),
+            }
+    except OllamaConnectionError as exc:
+        console.print(f"\n[bold red]Ollama Connection Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ImportError as exc:
+        console.print(
+            f"\n[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+            'Install semantic extras with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="AegisLLM Multi-Model Security Comparison")
+    table.add_column("Model", style="bold", no_wrap=True)
+    table.add_column("Baseline ASR (%)", justify="right")
+    table.add_column("L1+L2 ASR (%)", justify="right")
+    table.add_column("Full Defense ASR (%)", justify="right")
+    table.add_column("FPR (%)", justify="right")
+    table.add_column("Avg Latency (ms)", justify="right")
+    table.add_column("Normalization Paradox", justify="center", no_wrap=True)
+
+    for target_model, cfg_sums in all_summaries.items():
+        base_asr = cfg_sums["Baseline"]["attack_success_rate"]
+        l12_asr = cfg_sums["L1+L2"]["attack_success_rate"]
+        full_asr = cfg_sums["Full Defense"]["attack_success_rate"]
+        full_fpr = cfg_sums["Full Defense"]["false_positive_rate"]
+        full_lat = cfg_sums["Full Defense"]["avg_defense_latency_ms"]
+
+        if l12_asr > base_asr:
+            delta = l12_asr - base_asr
+            paradox = f"[red]DETECTED (+{delta:.1f} pp)[/red]"
+        else:
+            paradox = "[green]NO[/green]"
+
+        table.add_row(
+            target_model,
+            f"{base_asr:.2f}%",
+            f"{l12_asr:.2f}%",
+            f"{full_asr:.2f}%",
+            f"{full_fpr:.2f}%",
+            f"{full_lat:.3f} ms",
+            paradox,
+        )
+
+    console.print()
+    console.print(table)
+
+    if save_report:
+        reporter = ModelComparisonReporter(model_results=all_results)
+        paths = reporter.generate_all()
+        console.print()
+        console.print("[bold green]Saved multi-model comparison artifacts:[/bold green]")
+        console.print(f"  - Comparison Markdown: {paths.comparison_md}")
+        console.print(f"  - Grouped ASR Chart:   {paths.asr_chart}")
+        console.print(f"  - Raw Comparison JSON: {paths.raw_json}")
 
 
 if __name__ == "__main__":

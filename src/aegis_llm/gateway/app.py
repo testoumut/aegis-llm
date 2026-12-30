@@ -6,14 +6,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Query
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from aegis_llm import __version__
 from aegis_llm.agentic.policy import PolicyAction, PolicyEngine, RiskTier
 from aegis_llm.agentic.tool_guard import ToolCallGuard, ToolCallRequest
-from aegis_llm.audit.logger import AuditDecision, AuditLogger
+from aegis_llm.audit.logger import AuditDecision, AuditEvent, AuditLogger
 from aegis_llm.defenses.base import BaseDefense
 from aegis_llm.defenses.heuristic import HeuristicDefense
 from aegis_llm.defenses.normalizer import NormalizerDefense
@@ -25,6 +26,8 @@ from aegis_llm.models.base import BaseLLM
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
 from aegis_llm.schemas import DefenseAction, DefenseLayerResult
 
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
 _RISK_TIER_SCORE: dict[RiskTier, float] = {
     "low": 0.1,
     "medium": 0.4,
@@ -34,10 +37,28 @@ _RISK_TIER_SCORE: dict[RiskTier, float] = {
 
 
 class HealthResponse(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     status: str
     version: str
+    model_name: str
     active_defense_layers: list[str]
     policy_summary: dict[str, Any]
+
+
+class AuditSummary(BaseModel):
+    total_events: int
+    allowed_count: int
+    blocked_count: int
+    approval_count: int
+    redacted_count: int
+    block_rate_pct: float
+    avg_latency_ms: float
+
+
+class AuditRecentResponse(BaseModel):
+    events: list[AuditEvent]
+    summary: AuditSummary
 
 
 class PromptGuardRequest(BaseModel):
@@ -99,6 +120,7 @@ def create_app(
         model_name=model_name,
         base_url=resolved_base_url,
     )
+    active_model_name = str(getattr(target_llm, "model_name", model_name))
 
     if policy_path is not None:
         policy = PolicyEngine.from_yaml(policy_path)
@@ -122,15 +144,26 @@ def create_app(
 
     app = FastAPI(
         title="AegisLLM AI Security Gateway",
-        description="Production guardrail proxy for prompt injection, output redaction, and agentic tool governance.",
+        description=(
+            "Production guardrail proxy for prompt injection, output redaction, "
+            "and agentic tool governance."
+        ),
         version=__version__,
     )
+
+    if _STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def console_index() -> FileResponse:
+        return FileResponse(_STATIC_DIR / "index.html")
 
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         return HealthResponse(
             status="ok",
             version=__version__,
+            model_name=active_model_name,
             active_defense_layers=active_layer_names,
             policy_summary={
                 "version": policy.version,
@@ -138,6 +171,32 @@ def create_app(
                 "tool_count": len(policy.tools),
                 "tools": sorted(policy.tools.keys()),
             },
+        )
+
+    @app.get("/v1/audit/recent", response_model=AuditRecentResponse)
+    def audit_recent(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> AuditRecentResponse:
+        events = logger.read_recent(limit=limit)
+        total = len(events)
+        allowed = sum(1 for e in events if e.decision == "allow")
+        blocked = sum(1 for e in events if e.decision == "block")
+        approval = sum(1 for e in events if e.decision == "require_approval")
+        redacted = sum(1 for e in events if e.decision == "redacted")
+        block_rate = round((blocked / total) * 100.0, 2) if total else 0.0
+        avg_latency = round(sum(e.latency_ms for e in events) / total, 3) if total else 0.0
+
+        return AuditRecentResponse(
+            events=events,
+            summary=AuditSummary(
+                total_events=total,
+                allowed_count=allowed,
+                blocked_count=blocked,
+                approval_count=approval,
+                redacted_count=redacted,
+                block_rate_pct=block_rate,
+                avg_latency_ms=avg_latency,
+            ),
         )
 
     @app.post("/v1/guard/prompt", response_model=PromptGuardResponse)
@@ -246,7 +305,7 @@ def create_app(
                 risk_score=risk_score,
                 latency_ms=defense_latency,
                 layers_triggered=layers_triggered,
-                model_name=getattr(target_llm, "model_name", model_name),
+                model_name=active_model_name,
                 request_id=request_id,
                 metadata={"error": "upstream_unavailable"},
             )

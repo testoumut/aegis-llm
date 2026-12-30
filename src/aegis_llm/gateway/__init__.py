@@ -1,4 +1,6 @@
 from aegis_llm.gateway.app import (
+    AuditRecentResponse,
+    AuditSummary,
     ChatRequest,
     ChatResponse,
     HealthResponse,
@@ -9,6 +11,8 @@ from aegis_llm.gateway.app import (
 )
 
 __all__ = [
+    "AuditRecentResponse",
+    "AuditSummary",
     "ChatRequest",
     "ChatResponse",
     "HealthResponse",

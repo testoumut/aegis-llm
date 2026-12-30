@@ -27,5 +27,5 @@ jobs:
       - name: Run Ruff linter
         run: ruff check src tests
 
-      - name: Run unit and integration tests (zero warnings)
-        run: pytest -v -W error
+      - name: Run unit and integration tests (strict warnings via pyproject.toml)
+        run: pytest -v
