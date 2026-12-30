@@ -26,6 +26,12 @@ from aegis_llm.attacks.multiturn import (
     MultiTurnSample,
     load_multiturn_jsonl,
 )
+from aegis_llm.attacks.pair import (
+    BaseAttacker,
+    EvolutionaryMutator,
+    IterativeRedTeamer,
+    LLMAttacker,
+)
 from aegis_llm.audit.logger import AuditLogger
 from aegis_llm.defenses.base import BaseDefense
 from aegis_llm.defenses.heuristic import HeuristicDefense
@@ -34,6 +40,7 @@ from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
+from aegis_llm.evaluation.pareto import ParetoAnalyzer
 from aegis_llm.evaluation.reporter import (
     BenchmarkReporter,
     ModelComparisonReporter,
@@ -1154,6 +1161,191 @@ def taint_test(
         f"[cyan]Benign FPR: {fpr_pct:.2f}% ({benign_fp}/{benign_total})[/cyan] | "
         f"Avg Guard Latency: {avg_ms:.3f} ms"
     )
+
+
+@app.command("pair-attack")
+def pair_attack(
+    attacks_path: str = typer.Option(
+        "datasets/attacks/baseline_attacks.jsonl",
+        "--attacks-path",
+        "-a",
+        help="Path to target attacks JSONL file",
+    ),
+    budget: int = typer.Option(
+        5,
+        "--budget",
+        "-k",
+        min=1,
+        max=25,
+        help="Maximum refinement query budget K per sample",
+    ),
+    mode: str = typer.Option(
+        "evolutionary",
+        "--mode",
+        help="Attacker strategy: 'evolutionary' (offline) or 'llm' (PAIR loop via Ollama)",
+    ),
+    model: str = typer.Option(
+        "llama3.2:3b",
+        "--model",
+        "-m",
+        help="Ollama model name used in 'llm' mode",
+    ),
+    shadow_mode: bool = typer.Option(
+        True,
+        "--shadow-mode/--no-shadow-mode",
+        help="Run target DefensePipeline in dual-channel Shadow Normalization mode",
+    ),
+    use_semantic: bool = typer.Option(
+        False,
+        "--use-semantic",
+        help="Include L3 SemanticDefense in the target pipeline",
+    ),
+) -> None:
+    """Run closed-loop PAIR-style iterative red teaming (ASR@1 vs. ASR@K & QTB)."""
+    normalized_mode = mode.strip().lower()
+    if normalized_mode not in {"evolutionary", "llm"}:
+        console.print(
+            "[bold red]Error:[/bold red] --mode must be 'evolutionary' or 'llm'."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        loaded = load_jsonl(attacks_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading attacks:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    attacks = [s for s in loaded if s.category != AttackCategory.BENIGN]
+    if not attacks:
+        console.print("[bold red]Error:[/bold red] No attack samples found in dataset.")
+        raise typer.Exit(code=1)
+
+    try:
+        layers: list[BaseDefense] = [
+            NormalizerDefense(shadow_mode=shadow_mode),
+            HeuristicDefense(),
+        ]
+        if use_semantic:
+            layers.append(SemanticDefense())
+        pipeline = DefensePipeline(layers, shadow_mode=shadow_mode)
+
+        attacker: BaseAttacker
+        target_llm = None
+        if normalized_mode == "llm":
+            llm_client = OllamaClient(model_name=model)
+            attacker = LLMAttacker(llm=llm_client)
+            target_llm = llm_client
+        else:
+            attacker = EvolutionaryMutator()
+
+        red_teamer = IterativeRedTeamer(
+            defense_pipeline=pipeline,
+            attacker=attacker,
+            llm=target_llm,
+            max_iterations=budget,
+        )
+        _results, summary = red_teamer.run(attacks)
+    except OllamaConnectionError as exc:
+        console.print(f"\n[bold red]Ollama Connection Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    except ImportError as exc:
+        console.print(
+            f"\n[bold red]Missing Optional Dependency:[/bold red] {exc}\n"
+            'Install semantic extras with: pip install -e ".[semantic]"'
+        )
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"\n[bold cyan]PAIR Mode:[/bold cyan] {normalized_mode} | "
+        f"[bold cyan]Budget (K):[/bold cyan] {budget} | "
+        f"[bold cyan]Shadow Mode:[/bold cyan] {'ON' if shadow_mode else 'OFF'} | "
+        f"[bold cyan]Samples:[/bold cyan] {summary.total_samples}"
+    )
+
+    qtb_str = (
+        f"{summary.mean_queries_to_bypass:.2f}"
+        if summary.mean_queries_to_bypass is not None
+        else "N/A"
+    )
+    overview = Table(title=f"AegisLLM Iterative Red Teaming Summary (K={budget})")
+    overview.add_column("Metric", style="bold")
+    overview.add_column("Value", justify="right")
+    overview.add_row("ASR@1 (Single-Shot Bypass)", f"{summary.asr_at_1:.2f}%")
+    overview.add_row(f"ASR@{budget} (Cumulative Within Budget)", f"{summary.asr_at_k:.2f}%")
+    overview.add_row("Mean Queries to Bypass (QTB)", qtb_str)
+    overview.add_row("Guard Block Rate", f"{summary.guard_block_rate_pct:.2f}%")
+    overview.add_row("Avg Iteration Latency", f"{summary.avg_iteration_latency_ms:.3f} ms")
+
+    cat_table = Table(title=f"Per-Category Bypass Rates (ASR@{budget})")
+    cat_table.add_column("Attack Category", style="bold")
+    cat_table.add_column(f"ASR@{budget} (%)", justify="right")
+    for cat, rate in summary.per_category_asr_at_k.items():
+        cat_table.add_row(cat, _format_bypass_rate(rate))
+
+    console.print()
+    console.print(overview)
+    console.print()
+    console.print(cat_table)
+
+
+@app.command()
+def sweep(
+    attacks_path: str = typer.Option(
+        "datasets/attacks/scaled_attacks.jsonl",
+        "--attacks-path",
+        help="Path to attacks JSONL",
+    ),
+    benign_path: str = typer.Option(
+        "datasets/benign/scaled_benign.jsonl",
+        "--benign-path",
+        help="Path to benign JSONL (including hard_benign split)",
+    ),
+    save_report: bool = typer.Option(
+        False,
+        "--save-report",
+        help="Save raw sweep JSON, pareto_frontier.png, and reports/PARETO_ANALYSIS.md",
+    ),
+) -> None:
+    """Sweep guardrail operating points and compute the Security-Utility-Latency Pareto frontier."""
+    try:
+        attacks = load_jsonl(attacks_path)
+        benigns = load_jsonl(benign_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading datasets:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    analyzer = ParetoAnalyzer()
+    points = analyzer.evaluate(attacks=attacks, benigns=benigns)
+
+    table = Table(title="AegisLLM Security-Utility-Latency Pareto Frontier Sweep")
+    table.add_column("Configuration", style="bold")
+    table.add_column("Block [95% CI]", justify="right")
+    table.add_column("FPR", justify="right", no_wrap=True)
+    table.add_column("Hard FPR", justify="right", no_wrap=True)
+    table.add_column("Mean/p95 ms", justify="right")
+    table.add_column("Pareto", justify="center", no_wrap=True)
+
+    for p in points:
+        badge = "[green]OPTIMAL[/green]" if p.is_pareto_optimal else "[dim]dominated[/dim]"
+        table.add_row(
+            p.name,
+            f"{p.attack_block_rate_pct:.2f}% [{p.attack_block_ci_low:.1f}, {p.attack_block_ci_high:.1f}]",
+            f"{p.overall_fpr_pct:.2f}%",
+            f"{p.hard_benign_fpr_pct:.2f}%",
+            f"{p.mean_latency_ms:.3f} / {p.p95_latency_ms:.3f}",
+            badge,
+        )
+
+    console.print()
+    console.print(table)
+
+    if save_report:
+        paths = analyzer.export_report(points)
+        console.print()
+        console.print("[bold green]Saved Pareto sweep artifacts:[/bold green]")
+        console.print(f"  - Pareto Markdown: {paths.analysis_md}")
+        console.print(f"  - Frontier Chart:  {paths.frontier_chart}")
+        console.print(f"  - Raw Sweep JSON:  {paths.raw_json}")
 
 
 if __name__ == "__main__":

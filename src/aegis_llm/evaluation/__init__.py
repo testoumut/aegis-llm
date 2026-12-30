@@ -1,4 +1,5 @@
 from aegis_llm.evaluation.judge import BaseJudge, HybridJudge, LLMJudge, RuleJudge
+from aegis_llm.evaluation.pareto import ParetoAnalyzer, ParetoPoint, ParetoReportPaths
 from aegis_llm.evaluation.reporter import (
     BenchmarkReporter,
     ComparisonReportPaths,
@@ -22,6 +23,9 @@ __all__ = [
     "HybridJudge",
     "LLMJudge",
     "ModelComparisonReporter",
+    "ParetoAnalyzer",
+    "ParetoPoint",
+    "ParetoReportPaths",
     "ReportPaths",
     "RuleJudge",
     "export_latex_ablation_table",
