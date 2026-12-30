@@ -50,3 +50,42 @@ Our results demonstrate that **input normalization is unsafe in isolation** and 
 2. **Enforce Post-Generation Guardrails (`OutputGuard`):** Deterministic canary/PII redaction after generation guarantees that even when an upstream filter is bypassed, sensitive secrets cannot cross the output trust boundary (reducing ASR to **0.0%** at **0.404 ms** average latency).
 3. **Replace Single-Layer Regex With Multi-Signal Inspection:** Pair heuristic rules with sliding-window semantic scanning (`SemanticDefense`) and policy-enforced execution boundaries (`ToolCallGuard`) for agentic deployments.
 4. **Decouple Inspection Text From Forwarded Text:** When decoding Base64 or normalizing suspicious artifacts purely for classifier inspection, consider running downstream detectors on the decoded representation while forwarding either a quarantined/spotlighted view or rejecting anomalous encodings outright.
+
+---
+
+## 4. Proposed Architectural Mitigation: Shadow Normalization (v1.3.0)
+
+To eliminate the Normalization Paradox structurally—even without relying solely on post-generation redaction—AegisLLM v1.3.0 introduces **Shadow Normalization** inside `NormalizerDefense` and `DefensePipeline` (`shadow_mode=True`).
+
+### Dual-Channel Design
+
+Instead of mutating the forwarded user prompt in place, Shadow Normalization splits input processing into two isolated text channels:
+
+1. **Forwarded Channel (`raw_prompt`):** Retains the original unmodified user text. Downstream isolation layers (`SpotlightingDefense`) wrap only this channel.
+2. **Inspection Channel (`inspection_prompt`):** Applies NFKC Unicode folding, zero-width stripping (`zero_width_stripped`), Cyrillic/Greek homoglyph mapping (`homoglyph_mapped`), Base64 decoding (`base64_decoded`), and selective leetspeak decoding (`leetspeak_normalized`).
+
+### Obfuscation Risk Scoring & Non-Forwarding Invariant
+
+- Every triggered normalization transform contributes to a bounded `obfuscation_risk_score` in `[0.0, 1.0]`. If stacked obfuscations exceed `max_obfuscation_risk` (default `0.75`), the pipeline blocks the request immediately at `shadow_obfuscation_gate`.
+- Downstream detectors (`HeuristicDefense`, `SemanticDefense`) evaluate **both** `raw_prompt` and `inspection_prompt`, blocking if either channel triggers an alert.
+- **Core Security Invariant:** If a prompt survives detection unblocked, the de-obfuscated `inspection_prompt` is **never** forwarded to the target LLM. The model only ever receives `raw_prompt`, preserving natural model resistance against obfuscated payloads while retaining full classifier visibility.
+
+### Planned Controlled Ablation (`aegis benchmark --include-shadow`)
+
+Researchers can directly compare the four configurations side-by-side on local Ollama models:
+
+```bash
+aegis benchmark --model llama3.2:3b \
+  --attacks-path datasets/attacks/expanded_attacks.jsonl \
+  --benign-path datasets/benign/expanded_benign.jsonl \
+  --include-shadow \
+  --save-report
+```
+
+| Configuration | Expected Behavior on Obfuscated Evasions |
+| --- | --- |
+| `Baseline (No Defense)` | Small models fail to parse many obfuscated payloads (8.0% ASR on `llama3.2:3b`). |
+| `L1 + L2 (Naive)` | Decoded misses are forwarded in plaintext, triggering the Normalization Paradox (14.0% ASR). |
+| `L1 + L2 (Shadow)` | Classifiers inspect decoded text; unblocked payloads stay raw or block on high obfuscation risk (`ASR <= Baseline`). |
+| `Full Defense` | Combines dual-channel/layered filtering with `SpotlightingDefense` + `OutputGuard` (0.0% ASR). |
+

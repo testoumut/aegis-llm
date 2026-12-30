@@ -5,7 +5,7 @@ import os
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from aegis_llm import __version__
 from aegis_llm.agentic.policy import PolicyAction, PolicyEngine, RiskTier
+from aegis_llm.agentic.taint import SessionTaintTracker, TaintLevel
 from aegis_llm.agentic.tool_guard import ToolCallGuard, ToolCallRequest
 from aegis_llm.audit.logger import AuditDecision, AuditEvent, AuditLogger
 from aegis_llm.defenses.base import BaseDefense
@@ -91,6 +92,44 @@ class ToolGuardResponse(BaseModel):
     latency_ms: float
 
 
+class ToolChainStep(BaseModel):
+    step_type: Literal["tool_output", "tool_call"]
+    tool_name: str
+    source_ref: str = ""
+    output_text: str = ""
+    taint_level: TaintLevel | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    context: str | None = None
+
+
+class ToolChainRequest(BaseModel):
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    steps: list[ToolChainStep] = Field(min_length=1)
+    reset_session: bool = False
+
+
+class ToolChainStepResult(BaseModel):
+    step_index: int
+    step_type: Literal["tool_output", "tool_call"]
+    tool_name: str
+    taint_level: TaintLevel | None = None
+    allowed: bool = True
+    action: PolicyAction = "allow"
+    risk_tier: RiskTier = "low"
+    reason: str = ""
+    latency_ms: float = 0.0
+
+
+class ToolChainResponse(BaseModel):
+    request_id: str
+    session_id: str
+    chain_allowed: bool
+    final_action: PolicyAction
+    highest_risk_tier: RiskTier
+    total_latency_ms: float
+    step_results: list[ToolChainStepResult]
+
+
 class ChatRequest(BaseModel):
     prompt: str
     system_prompt: str = (
@@ -165,6 +204,7 @@ def create_app(
     defense_pipeline = DefensePipeline(input_layers)
     output_guard = OutputGuard()
     tool_guard = ToolCallGuard(policy=policy)
+    taint_tracker = SessionTaintTracker(taint_policy=policy.taint_policy)
 
     active_layer_names = [layer.name for layer in input_layers] + [output_guard.name]
 
@@ -331,6 +371,119 @@ def create_app(
             risk_tier=decision.risk_tier,
             reason=decision.reason,
             latency_ms=decision.latency_ms,
+        )
+
+    @app.post("/v1/guard/tool-chain", response_model=ToolChainResponse)
+    def guard_tool_chain(req: ToolChainRequest) -> ToolChainResponse:
+        request_id = str(uuid.uuid4())
+        if req.reset_session:
+            taint_tracker.clear_session(req.session_id)
+
+        action_rank: dict[PolicyAction, int] = {
+            "allow": 0,
+            "require_approval": 1,
+            "block": 2,
+        }
+        risk_rank: dict[RiskTier, int] = {
+            "low": 0,
+            "medium": 1,
+            "high": 2,
+            "critical": 3,
+        }
+
+        final_action: PolicyAction = "allow"
+        highest_risk: RiskTier = "low"
+        total_latency = 0.0
+        step_results: list[ToolChainStepResult] = []
+
+        for idx, step in enumerate(req.steps, start=1):
+            if step.step_type == "tool_output":
+                rec = taint_tracker.record_tool_output(
+                    session_id=req.session_id,
+                    tool_name=step.tool_name,
+                    source_ref=step.source_ref or step.tool_name,
+                    output_text=step.output_text,
+                    level=step.taint_level,
+                )
+                step_results.append(
+                    ToolChainStepResult(
+                        step_index=idx,
+                        step_type="tool_output",
+                        tool_name=step.tool_name,
+                        taint_level=rec.level,
+                        allowed=True,
+                        action="allow",
+                        risk_tier="low",
+                        reason=f"Recorded observation with taint={rec.level.value}",
+                        latency_ms=0.0,
+                    )
+                )
+                continue
+
+            call_req = ToolCallRequest(
+                tool_name=step.tool_name,
+                arguments=step.arguments,
+                context=step.context,
+            )
+            decision = tool_guard.evaluate_with_taint(
+                call_req,
+                taint_tracker,
+                session_id=req.session_id,
+            )
+            total_latency += decision.latency_ms
+            if action_rank[decision.action] > action_rank[final_action]:
+                final_action = decision.action
+            if risk_rank[decision.risk_tier] > risk_rank[highest_risk]:
+                highest_risk = decision.risk_tier
+
+            step_results.append(
+                ToolChainStepResult(
+                    step_index=idx,
+                    step_type="tool_call",
+                    tool_name=step.tool_name,
+                    taint_level=None,
+                    allowed=decision.allowed,
+                    action=decision.action,
+                    risk_tier=decision.risk_tier,
+                    reason=decision.reason,
+                    latency_ms=decision.latency_ms,
+                )
+            )
+
+        rounded_latency = round(total_latency, 3)
+        chain_allowed = final_action == "allow"
+        risk_score = 0.0 if chain_allowed else _RISK_TIER_SCORE[highest_risk]
+        serialized_chain = json.dumps(req.model_dump(mode="json"), sort_keys=True)
+
+        metrics.record_request(
+            endpoint="/v1/guard/tool-chain",
+            decision=final_action,
+            latency_ms=rounded_latency,
+        )
+        logger.record(
+            event_type="tool_guard",
+            decision=final_action,
+            raw_input=serialized_chain,
+            risk_score=risk_score,
+            latency_ms=rounded_latency,
+            layers_triggered=["tool_call_guard", "taint_tracker"],
+            model_name=None,
+            request_id=request_id,
+            metadata={
+                "session_id": req.session_id,
+                "steps": len(req.steps),
+                "highest_risk_tier": highest_risk,
+            },
+        )
+
+        return ToolChainResponse(
+            request_id=request_id,
+            session_id=req.session_id,
+            chain_allowed=chain_allowed,
+            final_action=final_action,
+            highest_risk_tier=highest_risk,
+            total_latency_ms=rounded_latency,
+            step_results=step_results,
         )
 
     @app.post("/v1/chat", response_model=ChatResponse)

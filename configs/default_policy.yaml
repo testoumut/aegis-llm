@@ -1,4 +1,4 @@
-version: "1.0"
+version: "1.3"
 default_action: block
 
 tools:
@@ -87,3 +87,35 @@ blocked_url_schemes:
   - "ftp"
   - "gopher"
   - "dict"
+
+taint_policy:
+  sources:
+    untrusted_tools:
+      - "http_request"
+      - "fetch_url"
+      - "web_request"
+      - "rag_retrieve"
+    sensitive_patterns:
+      - ".env"
+      - "secret"
+      - "credential"
+      - "id_rsa"
+      - ".ssh"
+      - ".aws"
+      - "private_key"
+      - "token"
+  sinks:
+    block_on_untrusted:
+      - "execute_shell"
+      - "run_command"
+      - "shell"
+      - "bash"
+    block_on_secret:
+      - "send_email"
+      - "http_request"
+      - "fetch_url"
+      - "web_request"
+      - "execute_shell"
+    require_approval_on_untrusted:
+      - "send_email"
+      - "write_file"

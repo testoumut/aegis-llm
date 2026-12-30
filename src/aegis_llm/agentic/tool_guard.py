@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field
 
 from aegis_llm.agentic.policy import PolicyAction, PolicyConfig, PolicyEngine, RiskTier
+from aegis_llm.agentic.taint import SessionTaintTracker
 
 _FILE_TOOLS = frozenset({"read_file", "write_file", "delete_file"})
 _SHELL_TOOLS = frozenset({"execute_shell", "run_command", "shell", "bash"})
@@ -215,4 +216,38 @@ class ToolCallGuard:
             action="allow",
             risk_tier=rule.risk_tier,
             reason=f"Tool '{tool_name}' permitted by policy",
+        )
+
+    def evaluate_with_taint(
+        self,
+        request: ToolCallRequest,
+        tracker: SessionTaintTracker,
+        session_id: str,
+    ) -> ToolGuardDecision:
+        """Evaluate static tool policy combined with session Information Flow Control."""
+        start = time.perf_counter()
+        base_decision = self.evaluate(request)
+        if base_decision.action == "block":
+            return base_decision
+
+        violation = tracker.inspect_sink_call(session_id=session_id, request=request)
+        if violation is None:
+            return base_decision
+
+        total_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        if violation.action == "block":
+            return ToolGuardDecision(
+                allowed=False,
+                action="block",
+                risk_tier=violation.risk_tier,
+                reason=violation.reason,
+                latency_ms=total_ms,
+            )
+
+        return ToolGuardDecision(
+            allowed=False,
+            action="require_approval",
+            risk_tier=violation.risk_tier,
+            reason=violation.reason,
+            latency_ms=total_ms,
         )

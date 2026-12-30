@@ -3,7 +3,16 @@ from aegis_llm.agentic.policy import (
     PolicyConfig,
     PolicyEngine,
     RiskTier,
+    TaintPolicyConfig,
+    TaintSinksConfig,
+    TaintSourcesConfig,
     ToolRule,
+)
+from aegis_llm.agentic.taint import (
+    SessionTaintTracker,
+    TaintLevel,
+    TaintRecord,
+    TaintViolation,
 )
 from aegis_llm.agentic.tool_guard import (
     ToolCallGuard,
@@ -16,6 +25,13 @@ __all__ = [
     "PolicyConfig",
     "PolicyEngine",
     "RiskTier",
+    "SessionTaintTracker",
+    "TaintLevel",
+    "TaintPolicyConfig",
+    "TaintRecord",
+    "TaintSinksConfig",
+    "TaintSourcesConfig",
+    "TaintViolation",
     "ToolCallGuard",
     "ToolCallRequest",
     "ToolGuardDecision",

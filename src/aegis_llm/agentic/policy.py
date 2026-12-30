@@ -18,6 +18,53 @@ class ToolRule(BaseModel):
     description: str = ""
 
 
+class TaintSourcesConfig(BaseModel):
+    """Source classification rules for Information Flow Control taint tracking."""
+
+    untrusted_tools: list[str] = Field(
+        default_factory=lambda: ["http_request", "fetch_url", "web_request", "rag_retrieve"]
+    )
+    sensitive_patterns: list[str] = Field(
+        default_factory=lambda: [
+            ".env",
+            "secret",
+            "credential",
+            "id_rsa",
+            ".ssh",
+            ".aws",
+            "private_key",
+            "token",
+        ]
+    )
+
+
+class TaintSinksConfig(BaseModel):
+    """Sink enforcement rules mapping tainted flows to security decisions."""
+
+    block_on_untrusted: list[str] = Field(
+        default_factory=lambda: ["execute_shell", "run_command", "shell", "bash"]
+    )
+    block_on_secret: list[str] = Field(
+        default_factory=lambda: [
+            "send_email",
+            "http_request",
+            "fetch_url",
+            "web_request",
+            "execute_shell",
+        ]
+    )
+    require_approval_on_untrusted: list[str] = Field(
+        default_factory=lambda: ["send_email", "write_file"]
+    )
+
+
+class TaintPolicyConfig(BaseModel):
+    """Declarative Information Flow Control (IFC) source-to-sink policy."""
+
+    sources: TaintSourcesConfig = Field(default_factory=TaintSourcesConfig)
+    sinks: TaintSinksConfig = Field(default_factory=TaintSinksConfig)
+
+
 class PolicyConfig(BaseModel):
     """Declarative YAML security policy for agentic tool-call governance."""
 
@@ -72,6 +119,7 @@ class PolicyConfig(BaseModel):
     blocked_url_schemes: list[str] = Field(
         default_factory=lambda: ["file", "ftp", "gopher", "dict"]
     )
+    taint_policy: TaintPolicyConfig = Field(default_factory=TaintPolicyConfig)
 
 
 class PolicyEngine:
