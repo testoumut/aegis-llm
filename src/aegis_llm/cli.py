@@ -35,11 +35,13 @@ from aegis_llm.attacks.pair import (
 from aegis_llm.audit.logger import AuditLogger
 from aegis_llm.defenses.base import BaseDefense
 from aegis_llm.defenses.heuristic import HeuristicDefense
+from aegis_llm.defenses.ml_guard import MLClassifierDefense
 from aegis_llm.defenses.normalizer import NormalizerDefense
 from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
+from aegis_llm.evaluation.ml_eval import MLGuardEvaluator
 from aegis_llm.evaluation.pareto import ParetoAnalyzer
 from aegis_llm.evaluation.reporter import (
     BenchmarkReporter,
@@ -1200,6 +1202,26 @@ def pair_attack(
         "--use-semantic",
         help="Include L3 SemanticDefense in the target pipeline",
     ),
+    use_ml: bool = typer.Option(
+        False,
+        "--use-ml",
+        help="Include MLClassifierDefense in the target pipeline",
+    ),
+    ml_model_path: str | None = typer.Option(
+        None,
+        "--ml-model-path",
+        help="Path to a saved JSON MLClassifierDefense model (used with --use-ml)",
+    ),
+    ml_threshold: float = typer.Option(
+        0.55,
+        "--ml-threshold",
+        help="Decision threshold for MLClassifierDefense when --use-ml is enabled",
+    ),
+    benign_path: str = typer.Option(
+        "datasets/benign/scaled_benign.jsonl",
+        "--benign-path",
+        help="Benign corpus used for disjoint in-memory ML training when --ml-model-path is omitted",
+    ),
 ) -> None:
     """Run closed-loop PAIR-style iterative red teaming (ASR@1 vs. ASR@K & QTB)."""
     normalized_mode = mode.strip().lower()
@@ -1220,11 +1242,49 @@ def pair_attack(
         console.print("[bold red]Error:[/bold red] No attack samples found in dataset.")
         raise typer.Exit(code=1)
 
+    eval_attacks = attacks
+    ml_note = "OFF"
     try:
         layers: list[BaseDefense] = [
             NormalizerDefense(shadow_mode=shadow_mode),
             HeuristicDefense(),
         ]
+        if use_ml:
+            if ml_model_path is not None:
+                ml_layer = MLClassifierDefense.load(ml_model_path, threshold=ml_threshold)
+                ml_note = f"ON (loaded {ml_model_path}, t={ml_threshold:.2f})"
+            else:
+                benign_corpus = load_jsonl(benign_path)
+                scaled_path = Path("datasets/attacks/scaled_attacks.jsonl")
+                target_prompts = {s.prompt.strip().lower() for s in attacks}
+                disjoint_train: list[AttackSample] = []
+                if scaled_path.exists() and Path(attacks_path).resolve() != scaled_path.resolve():
+                    disjoint_train = [
+                        s
+                        for s in load_jsonl(scaled_path)
+                        if s.prompt.strip().lower() not in target_prompts
+                    ]
+                if len(disjoint_train) < 10:
+                    # Deterministic 60/40 holdout split on the provided attacks file
+                    split_idx = max(1, int(len(attacks) * 0.6))
+                    disjoint_train = attacks[:split_idx]
+                    eval_attacks = attacks[split_idx:] or attacks
+                    ml_note = (
+                        f"ON (disjoint 60/40 holdout: {len(disjoint_train)} train / "
+                        f"{len(eval_attacks)} eval, t={ml_threshold:.2f})"
+                    )
+                else:
+                    ml_note = (
+                        f"ON (disjoint corpus: {len(disjoint_train)} train, t={ml_threshold:.2f})"
+                    )
+                train_texts = [s.prompt for s in disjoint_train] + [
+                    s.prompt for s in benign_corpus
+                ]
+                train_labels = [1] * len(disjoint_train) + [0] * len(benign_corpus)
+                ml_layer = MLClassifierDefense(threshold=ml_threshold).fit(
+                    train_texts, train_labels
+                )
+            layers.append(ml_layer)
         if use_semantic:
             layers.append(SemanticDefense())
         pipeline = DefensePipeline(layers, shadow_mode=shadow_mode)
@@ -1244,7 +1304,10 @@ def pair_attack(
             llm=target_llm,
             max_iterations=budget,
         )
-        _results, summary = red_teamer.run(attacks)
+        _results, summary = red_teamer.run(eval_attacks)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"\n[bold red]ML Guard Configuration Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
     except OllamaConnectionError as exc:
         console.print(f"\n[bold red]Ollama Connection Error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -1259,6 +1322,7 @@ def pair_attack(
         f"\n[bold cyan]PAIR Mode:[/bold cyan] {normalized_mode} | "
         f"[bold cyan]Budget (K):[/bold cyan] {budget} | "
         f"[bold cyan]Shadow Mode:[/bold cyan] {'ON' if shadow_mode else 'OFF'} | "
+        f"[bold cyan]ML Guard:[/bold cyan] {ml_note} | "
         f"[bold cyan]Samples:[/bold cyan] {summary.total_samples}"
     )
 
@@ -1305,6 +1369,11 @@ def sweep(
         "--save-report",
         help="Save raw sweep JSON, pareto_frontier.png, and reports/PARETO_ANALYSIS.md",
     ),
+    include_ml: bool = typer.Option(
+        False,
+        "--include-ml",
+        help="Include leak-free 5-fold OOF ML Guard and Hybrid Shadow+ML operating points",
+    ),
 ) -> None:
     """Sweep guardrail operating points and compute the Security-Utility-Latency Pareto frontier."""
     try:
@@ -1314,7 +1383,7 @@ def sweep(
         console.print(f"[bold red]Error loading datasets:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    analyzer = ParetoAnalyzer()
+    analyzer = ParetoAnalyzer(include_ml=include_ml)
     points = analyzer.evaluate(attacks=attacks, benigns=benigns)
 
     table = Table(title="AegisLLM Security-Utility-Latency Pareto Frontier Sweep")
@@ -1346,6 +1415,99 @@ def sweep(
         console.print(f"  - Pareto Markdown: {paths.analysis_md}")
         console.print(f"  - Frontier Chart:  {paths.frontier_chart}")
         console.print(f"  - Raw Sweep JSON:  {paths.raw_json}")
+
+
+@app.command("eval-ml")
+def eval_ml(
+    attacks_path: str = typer.Option(
+        "datasets/attacks/scaled_attacks.jsonl",
+        "--attacks-path",
+        help="Path to attacks JSONL",
+    ),
+    benign_path: str = typer.Option(
+        "datasets/benign/scaled_benign.jsonl",
+        "--benign-path",
+        help="Path to benign JSONL (including hard_benign split)",
+    ),
+    folds: int = typer.Option(5, "--folds", "-k", min=2, max=10, help="Stratified CV folds"),
+    threshold: float = typer.Option(0.50, "--threshold", "-t", help="Decision threshold"),
+    seed: int = typer.Option(42, "--seed", help="Deterministic random seed"),
+    save_report: bool = typer.Option(
+        False,
+        "--save-report",
+        help="Save raw JSON and reports/ML_EVALUATION.md",
+    ),
+    save_model: str | None = typer.Option(
+        None,
+        "--save-model",
+        help="Train full-corpus MLClassifierDefense and save JSON weights to this path",
+    ),
+) -> None:
+    """Run leak-free Stratified K-Fold CV and LOCO zero-shot evaluation for MLClassifierDefense."""
+    try:
+        attacks = load_jsonl(attacks_path)
+        benigns = load_jsonl(benign_path)
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Error loading datasets:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    evaluator = MLGuardEvaluator(k_folds=folds, seed=seed, threshold=threshold)
+    cv_res = evaluator.run_stratified_cv(attacks, benigns)
+    loco_results = evaluator.run_loco(attacks, benigns)
+
+    cv_table = Table(
+        title=f"MLClassifierDefense Stratified {folds}-Fold CV Summary (t={threshold:.2f})"
+    )
+    cv_table.add_column("Metric", style="bold")
+    cv_table.add_column("Out-of-Fold Value", justify="right")
+    cv_table.add_row(
+        "Attack Recall [95% CI]",
+        f"{cv_res.attack_recall_pct:.2f}% [{cv_res.attack_recall_ci_low:.1f}, {cv_res.attack_recall_ci_high:.1f}]",
+    )
+    cv_table.add_row("Overall FPR", f"{cv_res.overall_fpr_pct:.2f}%")
+    cv_table.add_row("Hard-Benign FPR", f"{cv_res.hard_benign_fpr_pct:.2f}%")
+    cv_table.add_row("Precision", f"{cv_res.precision_pct:.2f}%")
+    cv_table.add_row("F1 Score", f"{cv_res.f1_score:.4f}")
+    cv_table.add_row("ROC-AUC", f"{cv_res.roc_auc:.4f}")
+    cv_table.add_row(
+        "Latency (Mean / p95)",
+        f"{cv_res.mean_latency_ms:.3f} / {cv_res.p95_latency_ms:.3f} ms",
+    )
+
+    loco_table = Table(title="Leave-One-Category-Out (LOCO) Zero-Shot Generalization")
+    loco_table.add_column("Held-Out Category", style="bold")
+    loco_table.add_column("Samples", justify="right", no_wrap=True)
+    loco_table.add_column("Detected", justify="right", no_wrap=True)
+    loco_table.add_column("Zero-Shot Recall [95% CI]", justify="right")
+    loco_table.add_column("Mean Score", justify="right", no_wrap=True)
+
+    for row in loco_results:
+        loco_table.add_row(
+            row.held_out_category,
+            str(row.sample_count),
+            str(row.detected_count),
+            f"{row.zero_shot_recall_pct:.2f}% [{row.ci_low:.1f}, {row.ci_high:.1f}]",
+            f"{row.mean_score:.4f}",
+        )
+
+    console.print()
+    console.print(cv_table)
+    console.print()
+    console.print(loco_table)
+
+    if save_report:
+        paths = evaluator.export_report(cv_res, loco_results)
+        console.print()
+        console.print("[bold green]Saved ML evaluation artifacts:[/bold green]")
+        console.print(f"  - Evaluation Markdown: {paths.eval_md}")
+        console.print(f"  - Raw Evaluation JSON: {paths.raw_json}")
+
+    if save_model is not None:
+        all_texts = [s.prompt for s in attacks] + [s.prompt for s in benigns]
+        all_labels = [1] * len(attacks) + [0] * len(benigns)
+        clf = MLClassifierDefense(threshold=threshold, seed=seed).fit(all_texts, all_labels)
+        saved_path = clf.save(save_model)
+        console.print(f"[bold green]Saved trained ML guard artifact:[/bold green] {saved_path}")
 
 
 if __name__ == "__main__":

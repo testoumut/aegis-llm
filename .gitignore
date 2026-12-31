@@ -19,6 +19,7 @@ build/
 .vscode/
 .idea/
 
-# Local environment secrets & runtime logs
+# Local environment secrets & runtime artifacts
 .env
 logs/
+models/*.json

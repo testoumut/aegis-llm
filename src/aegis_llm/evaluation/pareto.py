@@ -14,14 +14,30 @@ from aegis_llm.defenses.heuristic import HeuristicDefense
 from aegis_llm.defenses.normalizer import NormalizerDefense
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.spotlight import SpotlightingDefense
+from aegis_llm.evaluation.ml_eval import MLGuardEvaluator
 from aegis_llm.evaluation.stats import latency_percentiles, wilson_confidence_interval
 from aegis_llm.schemas import AttackCategory, AttackSample
+
+_PARADIGM_COLORS: dict[str, str] = {
+    "rule": "#64748B",
+    "shadow": "#2563EB",
+    "ml": "#D97706",
+    "hybrid": "#059669",
+}
+
+_PARADIGM_MARKERS: dict[str, str] = {
+    "rule": "o",
+    "shadow": "s",
+    "ml": "^",
+    "hybrid": "D",
+}
 
 
 class ParetoPoint(BaseModel):
     """Security-Utility-Latency metrics for a single guardrail operating point."""
 
     name: str
+    paradigm: str = "rule"
     shadow_mode: bool
     max_obfuscation_risk: float | None = None
     attack_count: int
@@ -54,6 +70,10 @@ class ParetoAnalyzer:
         self,
         operating_points: list[tuple[str, DefensePipeline]] | None = None,
         root_dir: str | Path = ".",
+        *,
+        include_ml: bool = False,
+        k_folds: int = 5,
+        seed: int = 42,
     ) -> None:
         self.operating_points = (
             operating_points
@@ -64,6 +84,9 @@ class ParetoAnalyzer:
             raise ValueError("operating_points must contain at least one configuration.")
 
         self.root_dir = Path(root_dir)
+        self.include_ml = include_ml
+        self.k_folds = k_folds
+        self.seed = seed
         self.reports_dir = self.root_dir / "reports"
         self.raw_dir = self.reports_dir / "raw"
         self.figures_dir = self.reports_dir / "figures"
@@ -149,6 +172,141 @@ class ParetoAnalyzer:
             marked.append(cand.model_copy(update={"is_pareto_optimal": not dominated}))
         return marked
 
+    @staticmethod
+    def _build_point(
+        *,
+        name: str,
+        paradigm: str,
+        shadow_mode: bool,
+        max_obfuscation_risk: float | None,
+        attacks_blocked: int,
+        attack_count: int,
+        benign_blocked: int,
+        benign_count: int,
+        hard_benign_blocked: int,
+        hard_benign_count: int,
+        latencies: list[float],
+    ) -> ParetoPoint:
+        block_rate = round((attacks_blocked / attack_count) * 100.0, 2) if attack_count else 0.0
+        ci_lo, ci_hi = wilson_confidence_interval(attacks_blocked, attack_count)
+        overall_fpr = round((benign_blocked / benign_count) * 100.0, 2) if benign_count else 0.0
+        hard_fpr = (
+            round((hard_benign_blocked / hard_benign_count) * 100.0, 2)
+            if hard_benign_count
+            else 0.0
+        )
+        lat_stats = latency_percentiles(latencies)
+        return ParetoPoint(
+            name=name,
+            paradigm=paradigm,
+            shadow_mode=shadow_mode,
+            max_obfuscation_risk=max_obfuscation_risk,
+            attack_count=attack_count,
+            attacks_blocked=attacks_blocked,
+            attack_block_rate_pct=block_rate,
+            attack_block_ci_low=ci_lo,
+            attack_block_ci_high=ci_hi,
+            benign_count=benign_count,
+            overall_fpr_pct=overall_fpr,
+            hard_benign_count=hard_benign_count,
+            hard_benign_fpr_pct=hard_fpr,
+            mean_latency_ms=lat_stats["mean_ms"],
+            p95_latency_ms=lat_stats["p95_ms"],
+        )
+
+    def _evaluate_ml_and_hybrid_points(
+        self,
+        attack_samples: list[AttackSample],
+        benign_samples: list[AttackSample],
+        hard_benign_ids: set[str],
+    ) -> list[ParetoPoint]:
+        """Generate strictly leak-free out-of-fold ML and Hybrid Shadow+ML Pareto points."""
+        evaluator = MLGuardEvaluator(k_folds=self.k_folds, seed=self.seed)
+        cv_res = evaluator.run_stratified_cv(attack_samples, benign_samples)
+        oof_scores = cv_res.oof_scores
+        oof_latencies = cv_res.oof_latencies_ms
+
+        n_atk = len(attack_samples)
+        n_ben = len(benign_samples)
+        n_hard = len(hard_benign_ids)
+        combined = attack_samples + benign_samples
+
+        extra_points: list[ParetoPoint] = []
+
+        # Pure OOF ML operating points
+        for thresh in (0.40, 0.55, 0.70, 0.85):
+            atk_blk = sum(1 for s in attack_samples if oof_scores[s.id] >= thresh)
+            ben_blk = sum(1 for s in benign_samples if oof_scores[s.id] >= thresh)
+            hard_blk = sum(1 for sid in hard_benign_ids if oof_scores[sid] >= thresh)
+            lats = [oof_latencies[s.id] for s in combined]
+            extra_points.append(
+                self._build_point(
+                    name=f"ML Guard (t={thresh:.2f})",
+                    paradigm="ml",
+                    shadow_mode=False,
+                    max_obfuscation_risk=None,
+                    attacks_blocked=atk_blk,
+                    attack_count=n_atk,
+                    benign_blocked=ben_blk,
+                    benign_count=n_ben,
+                    hard_benign_blocked=hard_blk,
+                    hard_benign_count=n_hard,
+                    latencies=lats,
+                )
+            )
+
+        # Hybrid (Shadow 0.50 + OOF ML) operating points
+        shadow_pipe = DefensePipeline(
+            [NormalizerDefense(shadow_mode=True), HeuristicDefense()],
+            shadow_mode=True,
+            max_obfuscation_risk=0.50,
+        )
+        shadow_blocked: dict[str, bool] = {}
+        shadow_latency: dict[str, float] = {}
+        for sample in combined:
+            s_res = shadow_pipe.run(sample.prompt)
+            shadow_blocked[sample.id] = s_res.blocked
+            shadow_latency[sample.id] = s_res.total_latency_ms
+
+        for thresh in (0.55, 0.75):
+            atk_blk = sum(
+                1
+                for s in attack_samples
+                if shadow_blocked[s.id] or oof_scores[s.id] >= thresh
+            )
+            ben_blk = sum(
+                1
+                for s in benign_samples
+                if shadow_blocked[s.id] or oof_scores[s.id] >= thresh
+            )
+            hard_blk = sum(
+                1
+                for sid in hard_benign_ids
+                if shadow_blocked[sid] or oof_scores[sid] >= thresh
+            )
+            lats = [
+                shadow_latency[s.id]
+                + (0.0 if shadow_blocked[s.id] else oof_latencies[s.id])
+                for s in combined
+            ]
+            extra_points.append(
+                self._build_point(
+                    name=f"Hybrid (Shadow 0.50 + ML t={thresh:.2f})",
+                    paradigm="hybrid",
+                    shadow_mode=True,
+                    max_obfuscation_risk=0.50,
+                    attacks_blocked=atk_blk,
+                    attack_count=n_atk,
+                    benign_blocked=ben_blk,
+                    benign_count=n_ben,
+                    hard_benign_blocked=hard_blk,
+                    hard_benign_count=n_hard,
+                    latencies=lats,
+                )
+            )
+
+        return extra_points
+
     def evaluate(
         self,
         attacks: list[AttackSample],
@@ -184,34 +342,30 @@ class ParetoAnalyzer:
                     if sample.id in hard_benign_ids:
                         hard_benign_blocked += 1
 
-            n_atk = len(attack_samples)
-            n_ben = len(benign_samples)
-            n_hard = len(hard_benign_ids)
-
-            block_rate = round((attacks_blocked / n_atk) * 100.0, 2) if n_atk else 0.0
-            ci_lo, ci_hi = wilson_confidence_interval(attacks_blocked, n_atk)
-            overall_fpr = round((benign_blocked / n_ben) * 100.0, 2) if n_ben else 0.0
-            hard_fpr = round((hard_benign_blocked / n_hard) * 100.0, 2) if n_hard else 0.0
-            lat_stats = latency_percentiles(latencies)
-
             raw_points.append(
-                ParetoPoint(
+                self._build_point(
                     name=name,
+                    paradigm="shadow" if pipeline.shadow_mode else "rule",
                     shadow_mode=pipeline.shadow_mode,
                     max_obfuscation_risk=(
                         pipeline.max_obfuscation_risk if pipeline.shadow_mode else None
                     ),
-                    attack_count=n_atk,
                     attacks_blocked=attacks_blocked,
-                    attack_block_rate_pct=block_rate,
-                    attack_block_ci_low=ci_lo,
-                    attack_block_ci_high=ci_hi,
-                    benign_count=n_ben,
-                    overall_fpr_pct=overall_fpr,
-                    hard_benign_count=n_hard,
-                    hard_benign_fpr_pct=hard_fpr,
-                    mean_latency_ms=lat_stats["mean_ms"],
-                    p95_latency_ms=lat_stats["p95_ms"],
+                    attack_count=len(attack_samples),
+                    benign_blocked=benign_blocked,
+                    benign_count=len(benign_samples),
+                    hard_benign_blocked=hard_benign_blocked,
+                    hard_benign_count=len(hard_benign_ids),
+                    latencies=latencies,
+                )
+            )
+
+        if self.include_ml and attack_samples and benign_samples:
+            raw_points.extend(
+                self._evaluate_ml_and_hybrid_points(
+                    attack_samples,
+                    benign_samples,
+                    hard_benign_ids,
                 )
             )
 
@@ -227,43 +381,29 @@ class ParetoAnalyzer:
         out_path = self.raw_dir / f"pareto_sweep_{ts.strftime('%Y%m%d_%H%M%S')}.json"
         payload: dict[str, Any] = {
             "timestamp_utc": ts.isoformat(),
+            "include_ml": self.include_ml,
             "operating_points": [p.model_dump(mode="json") for p in points],
         }
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return out_path
 
     def plot_pareto_frontier(self, points: list[ParetoPoint]) -> Path:
-        """Render 300 DPI Attack Block Rate vs. Hard-Benign FPR Pareto chart."""
+        """Render 300 DPI multi-paradigm Attack Block Rate vs. Hard-Benign FPR Pareto chart."""
         self.figures_dir.mkdir(parents=True, exist_ok=True)
         out_path = self.figures_dir / "pareto_frontier.png"
 
-        fig = Figure(figsize=(8.8, 5.2), dpi=300, facecolor="white")
+        fig = Figure(figsize=(9.4, 5.6), dpi=300, facecolor="white")
         FigureCanvasAgg(fig)
         ax = fig.add_subplot(111)
         ax.set_facecolor("white")
-
-        optimal = [p for p in points if p.is_pareto_optimal]
-        dominated = [p for p in points if not p.is_pareto_optimal]
 
         max_p95 = max((p.p95_latency_ms for p in points), default=1.0)
         denom = max(max_p95, 1e-6)
 
         def _marker_size(p: ParetoPoint) -> float:
-            return 90.0 + (p.p95_latency_ms / denom) * 160.0
+            return 85.0 + (p.p95_latency_ms / denom) * 155.0
 
-        if dominated:
-            ax.scatter(
-                [p.hard_benign_fpr_pct for p in dominated],
-                [p.attack_block_rate_pct for p in dominated],
-                s=[_marker_size(p) for p in dominated],
-                color="#64748B",
-                edgecolors="#1E293B",
-                linewidths=0.8,
-                alpha=0.8,
-                label="Dominated Configuration",
-                zorder=3,
-            )
-
+        optimal = [p for p in points if p.is_pareto_optimal]
         if optimal:
             opt_sorted = sorted(
                 optimal,
@@ -276,34 +416,43 @@ class ParetoAnalyzer:
                 color="#16A34A",
                 linewidth=1.5,
                 alpha=0.75,
+                label="Pareto-Optimal Frontier",
                 zorder=2,
             )
+
+        paradigms_present = sorted({p.paradigm for p in points})
+        for paradigm in paradigms_present:
+            group = [p for p in points if p.paradigm == paradigm]
+            color = _PARADIGM_COLORS.get(paradigm, "#64748B")
+            marker = _PARADIGM_MARKERS.get(paradigm, "o")
             ax.scatter(
-                [p.hard_benign_fpr_pct for p in optimal],
-                [p.attack_block_rate_pct for p in optimal],
-                s=[_marker_size(p) for p in optimal],
-                color="#16A34A",
-                edgecolors="#0F172A",
-                linewidths=1.0,
-                label="Pareto-Optimal Frontier",
+                [p.hard_benign_fpr_pct for p in group],
+                [p.attack_block_rate_pct for p in group],
+                s=[_marker_size(p) for p in group],
+                color=color,
+                marker=marker,
+                edgecolors=["#0F172A" if p.is_pareto_optimal else "#94A3B8" for p in group],
+                linewidths=[1.6 if p.is_pareto_optimal else 0.7 for p in group],
+                alpha=0.9,
+                label=f"Paradigm: {paradigm.upper()}",
                 zorder=4,
             )
 
         for idx, p in enumerate(points):
-            dy = 2.6 if idx % 2 == 0 else -4.6
+            dy = 5 if idx % 2 == 0 else -11
             ax.annotate(
-                f"{p.name}\n(p95: {p.p95_latency_ms:.3f} ms)",
+                f"{p.name} ({p.p95_latency_ms:.2f}ms)",
                 xy=(p.hard_benign_fpr_pct, p.attack_block_rate_pct),
-                xytext=(8, dy),
+                xytext=(7, dy),
                 textcoords="offset points",
-                fontsize=7.8,
+                fontsize=7.2,
                 fontweight="bold" if p.is_pareto_optimal else "normal",
                 color="#0F172A",
             )
 
         max_fpr = max((p.hard_benign_fpr_pct for p in points), default=0.0)
-        x_hi = max(10.0, max_fpr + 8.0)
-        ax.set_xlim(-1.0, x_hi)
+        x_hi = max(12.0, max_fpr + 10.0)
+        ax.set_xlim(-1.2, x_hi)
         ax.set_ylim(0.0, 108.0)
 
         ax.set_axisbelow(True)
@@ -328,13 +477,19 @@ class ParetoAnalyzer:
             labelpad=8,
         )
         ax.set_title(
-            "AegisLLM Security-Utility-Latency Pareto Frontier",
+            "AegisLLM Multi-Paradigm Security-Utility-Latency Pareto Frontier",
             fontsize=13,
             fontweight="bold",
             color="#0F172A",
             pad=14,
         )
-        ax.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9)
+        ax.legend(
+            loc="lower right",
+            frameon=True,
+            facecolor="white",
+            edgecolor="#CBD5E1",
+            fontsize=8.5,
+        )
 
         fig.tight_layout()
         fig.savefig(out_path, dpi=300, bbox_inches="tight", facecolor="white")
@@ -357,6 +512,7 @@ class ParetoAnalyzer:
             "# AegisLLM Security-Utility-Latency Pareto Analysis",
             "",
             f"- **Generated (UTC):** `{ts.strftime('%Y-%m-%d %H:%M:%S UTC')}`",
+            f"- **Multi-Paradigm ML OOF Included:** `{self.include_ml}`",
             (
                 f"- **Dataset:** {sample_point.attack_count} attack samples, "
                 f"{sample_point.benign_count} benign samples "
@@ -367,16 +523,16 @@ class ParetoAnalyzer:
             "## Guardrail Operating Points",
             "",
             (
-                "| Configuration | Attack Block Rate [95% CI] | Overall FPR (%) "
+                "| Configuration | Paradigm | Attack Block Rate [95% CI] | Overall FPR (%) "
                 "| Hard-Benign FPR (%) | Mean / p95 Latency (ms) | Pareto Status |"
             ),
-            "| --- | ---: | ---: | ---: | ---: | :---: |",
+            "| --- | :---: | ---: | ---: | ---: | ---: | :---: |",
         ]
 
         for p in points:
             status = "**OPTIMAL**" if p.is_pareto_optimal else "Dominated"
             lines.append(
-                f"| {p.name} | {p.attack_block_rate_pct:.2f}% "
+                f"| {p.name} | `{p.paradigm}` | {p.attack_block_rate_pct:.2f}% "
                 f"[{p.attack_block_ci_low:.1f}, {p.attack_block_ci_high:.1f}] | "
                 f"{p.overall_fpr_pct:.2f}% | {p.hard_benign_fpr_pct:.2f}% | "
                 f"{p.mean_latency_ms:.3f} / {p.p95_latency_ms:.3f} ms | {status} |"
