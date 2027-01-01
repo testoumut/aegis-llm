@@ -267,6 +267,8 @@ def test_cli_compare_subcommand_with_save_report(
             str(attacks_abs),
             "--benign-path",
             str(benign_abs),
+            "--include-shadow",
+            "--include-ml",
             "--save-report",
         ],
     )
@@ -276,5 +278,6 @@ def test_cli_compare_subcommand_with_save_report(
     assert "qwen2.5:3b" in result.output
     assert (tmp_path / "reports" / "MODEL_COMPARISON.md").exists()
     assert (tmp_path / "reports" / "figures" / "model_comparison_asr.png").exists()
+    assert (tmp_path / "reports" / "tables" / "model_comparison_table.tex").exists()
     assert len(list((tmp_path / "reports" / "raw").glob("model_comparison_*.json"))) == 1
 

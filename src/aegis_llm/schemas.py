@@ -45,6 +45,7 @@ class DefenseLayerResult(BaseModel):
     latency_ms: float = 0.0
     reason: str = ""
     transformed_text: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class EvaluationRecord(BaseModel):

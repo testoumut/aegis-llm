@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-AuditEventType = Literal["prompt_guard", "tool_guard", "gateway_chat", "openai_proxy"]
+AuditEventType = Literal["prompt_guard", "tool_guard", "gateway_chat", "openai_proxy", "mcp_rpc"]
 AuditDecision = Literal["allow", "block", "require_approval", "redacted"]
 
 

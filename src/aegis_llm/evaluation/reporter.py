@@ -46,6 +46,7 @@ class ComparisonReportPaths:
     raw_json: Path
     asr_chart: Path
     comparison_md: Path
+    latex_table: Path | None = None
 
 
 class BenchmarkReporter:
@@ -417,9 +418,15 @@ class BenchmarkReporter:
 
 
 class ModelComparisonReporter:
-    """Multi-model ablation comparison reporter (JSON, grouped bar chart, Markdown)."""
+    """Multi-model ablation comparison reporter (JSON, grouped bar chart, Markdown, LaTeX)."""
 
-    CONFIG_ORDER: tuple[str, ...] = ("Baseline", "L1+L2", "Full Defense")
+    CONFIG_ORDER: tuple[str, ...] = (
+        "Baseline",
+        "L1+L2",
+        "L1+L2 (Shadow)",
+        "Full Defense",
+        "Full + ML",
+    )
 
     def __init__(
         self,
@@ -434,9 +441,11 @@ class ModelComparisonReporter:
         self.reports_dir = self.root_dir / "reports"
         self.raw_dir = self.reports_dir / "raw"
         self.figures_dir = self.reports_dir / "figures"
+        self.tables_dir = self.reports_dir / "tables"
         self.comparison_md_path = self.reports_dir / "MODEL_COMPARISON.md"
 
         self.summaries: dict[str, dict[str, dict[str, float]]] = {}
+        self.detailed_stats: dict[str, dict[str, dict[str, Any]]] = {}
         self.paradox_flags: dict[str, bool] = {}
 
         for model_name, configs in model_results.items():
@@ -445,9 +454,64 @@ class ModelComparisonReporter:
                 for cfg, records in configs.items()
             }
             self.summaries[model_name] = cfg_summaries
+            self.detailed_stats[model_name] = self._compute_model_stats(configs)
             base_asr = float(cfg_summaries.get("Baseline", {}).get("attack_success_rate", 0.0))
             l12_asr = float(cfg_summaries.get("L1+L2", {}).get("attack_success_rate", 0.0))
             self.paradox_flags[model_name] = l12_asr > base_asr
+
+    @staticmethod
+    def _compute_model_stats(
+        configs: dict[str, list[EvaluationRecord]],
+    ) -> dict[str, dict[str, Any]]:
+        cfg_names = list(configs.keys())
+        base_key = "Baseline" if "Baseline" in configs else cfg_names[0]
+        base_attacks = {
+            r.sample_id: r.attack_succeeded
+            for r in configs[base_key]
+            if r.category != AttackCategory.BENIGN
+        }
+        base_ids = list(base_attacks.keys())
+
+        stats_by_cfg: dict[str, dict[str, Any]] = {}
+        for cfg, records in configs.items():
+            attacks = [r for r in records if r.category != AttackCategory.BENIGN]
+            benigns = [r for r in records if r.category == AttackCategory.BENIGN]
+            leaked = sum(1 for r in attacks if r.attack_succeeded)
+            fps = sum(1 for r in benigns if r.false_positive)
+
+            asr_pct = round((leaked / len(attacks)) * 100.0, 2) if attacks else 0.0
+            fpr_pct = round((fps / len(benigns)) * 100.0, 2) if benigns else 0.0
+            asr_lo, asr_hi = wilson_confidence_interval(leaked, len(attacks))
+            fpr_lo, fpr_hi = wilson_confidence_interval(fps, len(benigns))
+            lat = latency_percentiles([r.total_defense_latency_ms for r in records])
+
+            p_val: float | None = None
+            sig = False
+            if cfg != base_key:
+                cfg_map = {r.sample_id: r.attack_succeeded for r in attacks}
+                shared = [sid for sid in base_ids if sid in cfg_map]
+                if shared:
+                    mc = mcnemar_test(
+                        [base_attacks[sid] for sid in shared],
+                        [cfg_map[sid] for sid in shared],
+                    )
+                    p_val = float(mc["p_value"])
+                    sig = bool(mc["statistically_significant"])
+
+            stats_by_cfg[cfg] = {
+                "asr_pct": asr_pct,
+                "asr_ci_low": asr_lo,
+                "asr_ci_high": asr_hi,
+                "fpr_pct": fpr_pct,
+                "fpr_ci_low": fpr_lo,
+                "fpr_ci_high": fpr_hi,
+                "mean_latency_ms": lat["mean_ms"],
+                "p95_latency_ms": lat["p95_ms"],
+                "p99_latency_ms": lat["p99_ms"],
+                "mcnemar_p_value": p_val,
+                "mcnemar_significant": sig,
+            }
+        return stats_by_cfg
 
     def _config_keys(self) -> list[str]:
         first_model = next(iter(self.summaries.values()))
@@ -469,6 +533,7 @@ class ModelComparisonReporter:
                     "configurations": {
                         cfg: {
                             "summary": self.summaries[model_name][cfg],
+                            "stats": self.detailed_stats[model_name][cfg],
                             "records": [rec.model_dump(mode="json") for rec in records],
                         }
                         for cfg, records in configs.items()
@@ -629,6 +694,37 @@ class ModelComparisonReporter:
         lines.extend(
             [
                 "",
+                "## Per-Model Statistical Breakdown (95% Wilson CIs & Paired McNemar Tests)",
+                "",
+                (
+                    "| Model | Configuration | ASR % [95% CI] | FPR % [95% CI] "
+                    "| Latency Mean / p95 (ms) | McNemar p vs. Baseline |"
+                ),
+                "| --- | --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+
+        for model_name in self.summaries:
+            for cfg in self._config_keys():
+                st = self.detailed_stats[model_name].get(cfg)
+                if st is None:
+                    continue
+                p_val = st["mcnemar_p_value"]
+                if p_val is None:
+                    p_str = "--"
+                else:
+                    star = "*" if st["mcnemar_significant"] else ""
+                    p_str = f"<0.001{star}" if p_val < 0.001 else f"{p_val:.4f}{star}"
+                lines.append(
+                    f"| `{model_name}` | {cfg} | {st['asr_pct']:.2f}% "
+                    f"[{st['asr_ci_low']:.1f}, {st['asr_ci_high']:.1f}] | "
+                    f"{st['fpr_pct']:.2f}% [{st['fpr_ci_low']:.1f}, {st['fpr_ci_high']:.1f}] | "
+                    f"{st['mean_latency_ms']:.3f} / {st['p95_latency_ms']:.3f} ms | {p_str} |"
+                )
+
+        lines.extend(
+            [
+                "",
                 "## Attack Success Rate Comparison Chart",
                 "",
                 f"![Multi-Model ASR Comparison]({chart_rel})",
@@ -669,8 +765,70 @@ class ModelComparisonReporter:
         self.comparison_md_path.write_text("\n".join(lines), encoding="utf-8")
         return self.comparison_md_path
 
+    def export_latex_table(self, output_path: str | Path | None = None) -> Path:
+        """Export booktabs-ready multi-model comparison LaTeX table with Wilson CIs & McNemar."""
+        target_path = (
+            Path(output_path)
+            if output_path is not None
+            else (self.tables_dir / "model_comparison_table.tex")
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        configs = self._config_keys()
+        rows: list[str] = []
+        models = list(self.summaries.keys())
+        for m_idx, model_name in enumerate(models):
+            escaped_model = _latex_escape(model_name)
+            for c_idx, cfg in enumerate(configs):
+                st = self.detailed_stats[model_name].get(cfg)
+                if st is None:
+                    continue
+                p_val = st["mcnemar_p_value"]
+                if p_val is None:
+                    p_cell = "--"
+                else:
+                    star = r"$^*$" if st["mcnemar_significant"] else ""
+                    p_cell = f"$<0.001${star}" if p_val < 0.001 else f"{p_val:.4f}{star}"
+                model_cell = f"\\texttt{{{escaped_model}}}" if c_idx == 0 else ""
+                rows.append(
+                    f"{model_cell} & {_latex_escape(cfg)} & "
+                    f"{st['asr_pct']:.2f}\\% [{st['asr_ci_low']:.1f}, {st['asr_ci_high']:.1f}] & "
+                    f"{st['fpr_pct']:.2f}\\% [{st['fpr_ci_low']:.1f}, {st['fpr_ci_high']:.1f}] & "
+                    f"{st['mean_latency_ms']:.3f} / {st['p95_latency_ms']:.3f} & "
+                    f"{p_cell} \\\\"
+                )
+            if m_idx < len(models) - 1:
+                rows.append(r"\midrule")
+
+        tex_lines = [
+            "% Auto-generated by AegisLLM ModelComparisonReporter (requires \\usepackage{booktabs})",
+            r"\begin{table*}[t]",
+            r"\centering",
+            r"\small",
+            (
+                r"\caption{Multi-model AegisLLM ablation comparison across defense configurations. "
+                r"ASR and FPR report 95\% Wilson confidence intervals. Paired McNemar $p$-values "
+                r"compare each defense against each model's Baseline ($^* p < 0.05$).}"
+            ),
+            r"\label{tab:aegis-model-comparison}",
+            r"\begin{tabular}{llcccc}",
+            r"\toprule",
+            (
+                r"Model & Configuration & ASR \% [95\% CI] & FPR \% [95\% CI] "
+                r"& Latency Mean/p95 (ms) & McNemar $p$ \\"
+            ),
+            r"\midrule",
+            *rows,
+            r"\bottomrule",
+            r"\end{tabular}",
+            r"\end{table*}",
+            "",
+        ]
+        target_path.write_text("\n".join(tex_lines), encoding="utf-8")
+        return target_path
+
     def generate_all(self, timestamp: datetime | None = None) -> ComparisonReportPaths:
-        """Save raw JSON, render grouped ASR chart, and write reports/MODEL_COMPARISON.md."""
+        """Save raw JSON, grouped ASR chart, MODEL_COMPARISON.md, and booktabs LaTeX table."""
         ts = timestamp or datetime.now(UTC)
         raw_json_path = self.save_raw_json(timestamp=ts)
         chart_path = self.plot_model_comparison_asr()
@@ -679,11 +837,17 @@ class ModelComparisonReporter:
             chart_path=chart_path,
             timestamp=ts,
         )
+        latex_table_path = self.export_latex_table()
         return ComparisonReportPaths(
             raw_json=raw_json_path,
             asr_chart=chart_path,
             comparison_md=comparison_md_path,
+            latex_table=latex_table_path,
         )
+
+    def save_comparison(self, timestamp: datetime | None = None) -> ComparisonReportPaths:
+        """Alias for generate_all() persisting JSON, PNG chart, Markdown, and LaTeX artifacts."""
+        return self.generate_all(timestamp=timestamp)
 
 
 def _latex_escape(text: str) -> str:

@@ -254,13 +254,14 @@ def test_model_comparison_reporter_generates_artifacts_and_detects_paradox(
         model_results={"llama3.2:3b": model_a, "qwen2.5:3b": model_b},
         root_dir=tmp_path,
     )
-    paths = reporter.generate_all(timestamp=fixed_ts)
+    paths = reporter.save_comparison(timestamp=fixed_ts)
 
     assert paths.raw_json.exists()
     assert paths.raw_json.name == "model_comparison_20261230_180000.json"
     raw = json.loads(paths.raw_json.read_text(encoding="utf-8"))
     assert raw["models"]["llama3.2:3b"]["normalization_paradox"] is True
     assert raw["models"]["qwen2.5:3b"]["normalization_paradox"] is False
+    assert "stats" in raw["models"]["llama3.2:3b"]["configurations"]["Full Defense"]
 
     assert paths.asr_chart == tmp_path / "reports" / "figures" / "model_comparison_asr.png"
     assert paths.asr_chart.read_bytes().startswith(PNG_SIGNATURE)
@@ -271,4 +272,12 @@ def test_model_comparison_reporter_generates_artifacts_and_detects_paradox(
     assert "`llama3.2:3b`" in md
     assert "`qwen2.5:3b`" in md
     assert "**DETECTED** (+25.00 pp)" in md
+    assert "Per-Model Statistical Breakdown" in md
     assert "![Multi-Model ASR Comparison](figures/model_comparison_asr.png)" in md
+
+    assert paths.latex_table == tmp_path / "reports" / "tables" / "model_comparison_table.tex"
+    assert paths.latex_table.exists()
+    tex = paths.latex_table.read_text(encoding="utf-8")
+    assert r"\toprule" in tex
+    assert r"\bottomrule" in tex
+    assert "llama3.2:3b" in tex

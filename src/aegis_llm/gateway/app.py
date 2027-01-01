@@ -31,6 +31,7 @@ from aegis_llm.gateway.security import (
     TokenBucketRateLimiter,
     verify_api_key,
 )
+from aegis_llm.mcp import MCPDecision, MCPSecurityProxy, MCPToolScanReport
 from aegis_llm.models.base import BaseLLM
 from aegis_llm.models.ollama_client import OllamaClient, OllamaConnectionError
 from aegis_llm.schemas import DefenseAction, DefenseLayerResult
@@ -190,6 +191,32 @@ class OpenAIChatCompletionResponse(BaseModel):
     usage: OpenAIUsage
 
 
+class MCPRPCRequest(BaseModel):
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    rpc_message: dict[str, Any]
+    direction: Literal["request", "response"] = "request"
+    tool_name: str | None = None
+    source_ref: str | None = None
+
+
+class MCPRPCResponse(BaseModel):
+    request_id: str
+    session_id: str
+    direction: Literal["request", "response"]
+    allowed: bool
+    action: PolicyAction
+    risk_tier: RiskTier
+    reason: str
+    method: str
+    tool_name: str | None = None
+    taint_violation: bool = False
+    taint_level: TaintLevel | None = None
+    latency_ms: float
+    sanitized_payload: dict[str, Any] | None = None
+    jsonrpc_error: dict[str, Any] | None = None
+    scan_report: MCPToolScanReport | None = None
+
+
 def _resolve_rate_limit_rpm(explicit_rpm: int | None) -> int | None:
     if explicit_rpm is not None:
         return explicit_rpm
@@ -261,6 +288,11 @@ def create_app(
     output_guard = OutputGuard()
     tool_guard = ToolCallGuard(policy=policy)
     taint_tracker = SessionTaintTracker(taint_policy=policy.taint_policy)
+    mcp_proxy = MCPSecurityProxy(
+        policy=policy,
+        tool_guard=tool_guard,
+        taint_tracker=taint_tracker,
+    )
 
     active_layer_names = [layer.name for layer in input_layers] + [output_guard.name]
 
@@ -823,6 +855,72 @@ def create_app(
                 "X-Aegis-Decision": decision,
             },
             content=completion_payload.model_dump(mode="json"),
+        )
+
+    @app.post("/v1/mcp/rpc", response_model=MCPRPCResponse)
+    def guard_mcp_rpc(req: MCPRPCRequest) -> MCPRPCResponse:
+        request_id = str(uuid.uuid4())
+        decision: MCPDecision
+        if req.direction == "request":
+            decision = mcp_proxy.inspect_rpc_request(
+                session_id=req.session_id,
+                rpc_request=req.rpc_message,
+            )
+        else:
+            decision = mcp_proxy.inspect_rpc_response(
+                session_id=req.session_id,
+                rpc_response=req.rpc_message,
+                tool_name=req.tool_name,
+                source_ref=req.source_ref,
+            )
+
+        risk_score = 0.0 if decision.allowed else _RISK_TIER_SCORE[decision.risk_tier]
+        layers_triggered = ["mcp_security_proxy"]
+        if decision.taint_violation:
+            layers_triggered.append("taint_tracker")
+        if decision.scan_report is not None and decision.scan_report.quarantined_tools:
+            layers_triggered.append("mcp_tool_poisoning_guard")
+
+        serialized = json.dumps(req.rpc_message, sort_keys=True)
+        metrics.record_request(
+            endpoint="/v1/mcp/rpc",
+            decision=decision.action,
+            latency_ms=decision.latency_ms,
+        )
+        logger.record(
+            event_type="mcp_rpc",
+            decision=decision.action,
+            raw_input=serialized,
+            risk_score=risk_score,
+            latency_ms=decision.latency_ms,
+            layers_triggered=layers_triggered,
+            model_name=None,
+            request_id=request_id,
+            metadata={
+                "session_id": req.session_id,
+                "direction": req.direction,
+                "method": decision.method,
+                "tool_name": decision.tool_name,
+                "taint_violation": decision.taint_violation,
+            },
+        )
+
+        return MCPRPCResponse(
+            request_id=request_id,
+            session_id=req.session_id,
+            direction=req.direction,
+            allowed=decision.allowed,
+            action=decision.action,
+            risk_tier=decision.risk_tier,
+            reason=decision.reason,
+            method=decision.method,
+            tool_name=decision.tool_name,
+            taint_violation=decision.taint_violation,
+            taint_level=decision.taint_level,
+            latency_ms=decision.latency_ms,
+            sanitized_payload=decision.sanitized_payload,
+            jsonrpc_error=decision.jsonrpc_error,
+            scan_report=decision.scan_report,
         )
 
     return app

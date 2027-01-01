@@ -49,7 +49,7 @@ def test_gateway_health_endpoint(tmp_path: Path) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["version"] == "1.5.0"
+    assert body["version"] == "1.6.0"
     assert body["model_name"] == "mock-gateway-llm"
     assert body["auth_enabled"] is False
     assert body["rate_limit_rpm"] is None
@@ -229,6 +229,7 @@ def test_gateway_web_console_and_static_assets(tmp_path: Path) -> None:
     assert "AegisLLM" in index_resp.text
     assert "Tool Chain (IFC)" in index_resp.text
     assert "/v1/guard/tool-chain" in index_resp.text
+    assert "mcp_rpc" in index_resp.text
     assert "/static/app.js" in index_resp.text
 
     css_resp = client.get("/static/styles.css")
