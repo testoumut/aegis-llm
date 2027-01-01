@@ -1,0 +1,14 @@
+.venv/
+.git/
+.gitignore
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+logs/
+reports/raw/
+datasets/real/*.jsonl
+models/*.json
+.DS_Store

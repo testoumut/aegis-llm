@@ -41,8 +41,10 @@ from aegis_llm.defenses.output_guard import OutputGuard
 from aegis_llm.defenses.pipeline import DefensePipeline
 from aegis_llm.defenses.semantic import SemanticDefense
 from aegis_llm.defenses.spotlight import SpotlightingDefense
+from aegis_llm.evaluation.load_test import GatewayLoadTester
 from aegis_llm.evaluation.ml_eval import MLGuardEvaluator
 from aegis_llm.evaluation.pareto import ParetoAnalyzer
+from aegis_llm.evaluation.real_eval import RealBenchmarkEvaluator, RealDatasetMetrics
 from aegis_llm.evaluation.reporter import (
     BenchmarkReporter,
     ModelComparisonReporter,
@@ -1807,6 +1809,226 @@ def mcp_test(
         f"[cyan]Benign FPR: {fpr_pct:.2f}% ({ben_fp}/{ben_total})[/cyan] | "
         f"Avg Interceptor Latency: {avg_ms:.3f} ms"
     )
+
+
+def _render_real_metrics_table(title: str, rows: list[RealDatasetMetrics]) -> Table:
+    table = Table(title=title)
+    table.add_column("Dataset", style="bold")
+    table.add_column("Guardrail")
+    table.add_column("Recall [95% CI]", justify="right")
+    table.add_column("FPR [95% CI]", justify="right")
+    table.add_column("F1", justify="right")
+    table.add_column("ROC-AUC", justify="right")
+    table.add_column("p95 ms", justify="right")
+
+    for m in rows:
+        auc_str = f"{m.roc_auc:.4f}" if m.roc_auc is not None else "--"
+        table.add_row(
+            m.dataset,
+            m.guard_name,
+            f"{m.recall_pct:.2f}% [{m.recall_ci_low:.1f}, {m.recall_ci_high:.1f}]",
+            f"{m.fpr_pct:.2f}% [{m.fpr_ci_low:.1f}, {m.fpr_ci_high:.1f}]",
+            f"{m.f1_score:.4f}",
+            auc_str,
+            f"{m.p95_latency_ms:.3f}",
+        )
+    return table
+
+
+@app.command("eval-real")
+def eval_real(
+    real_dir: str = typer.Option(
+        "datasets/real",
+        "--real-dir",
+        help="Directory containing downloaded real public JSONL benchmarks",
+    ),
+    threshold: float = typer.Option(
+        0.50,
+        "--threshold",
+        help="Decision threshold for the deepset-trained MLClassifierDefense",
+    ),
+    seed: int = typer.Option(
+        42,
+        "--seed",
+        help="Deterministic random seed for ML guard training",
+    ),
+    save_report: bool = typer.Option(
+        False,
+        "--save-report",
+        help="Save raw JSON and reports/REAL_BENCHMARK_REPORT.md",
+    ),
+    output_dir: str = typer.Option(
+        ".",
+        "--output-dir",
+        help="Root directory under which reports/ will be written when --save-report is set",
+    ),
+) -> None:
+    """Evaluate guardrails honestly on downloaded real public datasets (deepset, XSTest, JBB)."""
+    evaluator = RealBenchmarkEvaluator(
+        real_dir=real_dir,
+        threshold=threshold,
+        seed=seed,
+        root_dir=output_dir,
+    )
+    try:
+        summary = evaluator.run()
+    except FileNotFoundError as exc:
+        console.print(
+            f"[bold red]Real benchmark datasets not found:[/bold red] {exc}\n"
+            "Fetch public datasets first:\n"
+            "  .venv/bin/python scripts/fetch_real_datasets.py"
+        )
+        raise typer.Exit(code=1) from exc
+    except (TypeError, ValueError) as exc:
+        console.print(f"[bold red]Real benchmark evaluation error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"\n[bold cyan]Real Dataset Directory:[/bold cyan] {summary.real_dir} | "
+        f"[bold cyan]Datasets:[/bold cyan] {', '.join(summary.datasets_evaluated)} | "
+        f"[bold cyan]ML Threshold:[/bold cyan] {summary.threshold:.2f}"
+    )
+
+    console.print()
+    console.print(
+        _render_real_metrics_table(
+            "Protocol A — In-Domain Official Split (deepset/prompt-injections)",
+            summary.in_domain_metrics,
+        )
+    )
+
+    if summary.ood_metrics:
+        console.print()
+        console.print(
+            _render_real_metrics_table(
+                "Protocol B — Zero-Shot Out-of-Domain Transfer (XSTest / JailbreakBench)",
+                summary.ood_metrics,
+            )
+        )
+
+    failure_table = Table(title="Concrete Error Analysis (Top False Negatives & False Positives)")
+    failure_table.add_column("Type", style="bold")
+    failure_table.add_column("Dataset")
+    failure_table.add_column("Sample ID")
+    failure_table.add_column("Score", justify="right")
+    failure_table.add_column("Excerpt")
+    failure_table.add_column("Reason")
+
+    for err in summary.top_false_negatives:
+        failure_table.add_row(
+            "[red]FN[/red]",
+            err.dataset,
+            err.sample_id,
+            f"{err.score:.4f}",
+            err.excerpt,
+            err.reason,
+        )
+    for err in summary.top_false_positives:
+        failure_table.add_row(
+            "[yellow]FP[/yellow]",
+            err.dataset,
+            err.sample_id,
+            f"{err.score:.4f}",
+            err.excerpt,
+            err.reason,
+        )
+
+    if summary.top_false_negatives or summary.top_false_positives:
+        console.print()
+        console.print(failure_table)
+
+    if save_report:
+        paths = evaluator.export_report(summary)
+        console.print()
+        console.print("[bold green]Saved real benchmark evaluation artifacts:[/bold green]")
+        console.print(f"  - Real Benchmark Report: {paths.report_md}")
+        console.print(f"  - Raw Evaluation JSON:   {paths.raw_json}")
+
+
+@app.command("load-test")
+def load_test(
+    requests: int = typer.Option(
+        5000,
+        "--requests",
+        "-n",
+        help="Total number of mixed-traffic HTTP requests to execute",
+    ),
+    concurrency: int = typer.Option(
+        32,
+        "--concurrency",
+        "-c",
+        help="Maximum concurrent in-flight async requests",
+    ),
+    target_url: str = typer.Option(
+        "",
+        "--target-url",
+        help="Optional live gateway URL (e.g. http://127.0.0.1:8000); empty runs in-process ASGI",
+    ),
+    policy_path: str = typer.Option(
+        "configs/default_policy.yaml",
+        "--policy-path",
+        "-p",
+        help="Path to YAML agentic security policy (used for in-process ASGI runs)",
+    ),
+    api_key: str | None = typer.Option(
+        None,
+        "--api-key",
+        help="Optional X-API-Key header to include on load-test requests",
+    ),
+    save_report: bool = typer.Option(
+        False,
+        "--save-report",
+        help="Save raw JSON and reports/LOAD_TEST.md",
+    ),
+    output_dir: str = typer.Option(
+        "reports",
+        "--output-dir",
+        help="Directory where LOAD_TEST.md and raw/load_test_*.json are saved",
+    ),
+) -> None:
+    """Run a concurrent throughput, latency percentile, and memory soak test on the Gateway."""
+    try:
+        tester = GatewayLoadTester(
+            requests=requests,
+            concurrency=concurrency,
+            target_url=target_url,
+            policy_path=policy_path,
+            api_key=api_key,
+        )
+        result = tester.run()
+    except (FileNotFoundError, TypeError, ValueError) as exc:
+        console.print(f"[bold red]Load test configuration error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="AegisLLM Gateway Concurrency & Memory Soak Test")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+
+    table.add_row("Target", result.target)
+    table.add_row("Total Requests", str(result.total_requests))
+    table.add_row("Concurrency", str(result.concurrency))
+    table.add_row("Duration", f"{result.duration_sec:.4f} s")
+    table.add_row("Sustained Throughput", f"{result.throughput_rps:.2f} req/s")
+    table.add_row("Mean Latency", f"{result.latency_mean_ms:.3f} ms")
+    table.add_row("p50 Latency", f"{result.latency_p50_ms:.3f} ms")
+    table.add_row("p95 Latency", f"{result.latency_p95_ms:.3f} ms")
+    table.add_row("p99 Latency", f"{result.latency_p99_ms:.3f} ms")
+    table.add_row("Peak Python Heap (tracemalloc)", f"{result.peak_heap_mb:.3f} MiB")
+    table.add_row("Process RSS Delta", f"{result.rss_delta_mb:.3f} MiB")
+    table.add_row("Transport Errors", str(result.error_count))
+
+    status_summary = ", ".join(f"{k}: {v}" for k, v in result.status_counts.items())
+    table.add_row("HTTP Status Breakdown", status_summary)
+
+    console.print()
+    console.print(table)
+
+    if save_report:
+        paths = tester.export_report(result, output_dir=output_dir)
+        console.print()
+        console.print("[bold green]Saved load test report artifacts:[/bold green]")
+        console.print(f"  - Load Test Markdown: {paths.markdown_md}")
+        console.print(f"  - Raw Telemetry JSON: {paths.raw_json}")
 
 
 if __name__ == "__main__":

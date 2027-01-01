@@ -1,4 +1,9 @@
 from aegis_llm.evaluation.judge import BaseJudge, HybridJudge, LLMJudge, RuleJudge
+from aegis_llm.evaluation.load_test import (
+    GatewayLoadTester,
+    LoadTestReportPaths,
+    LoadTestResult,
+)
 from aegis_llm.evaluation.ml_eval import (
     CVEvaluationResult,
     LOCOCategoryResult,
@@ -7,6 +12,13 @@ from aegis_llm.evaluation.ml_eval import (
     compute_roc_auc,
 )
 from aegis_llm.evaluation.pareto import ParetoAnalyzer, ParetoPoint, ParetoReportPaths
+from aegis_llm.evaluation.real_eval import (
+    ErrorCase,
+    RealBenchmarkEvaluator,
+    RealBenchmarkSummary,
+    RealDatasetMetrics,
+    RealEvalReportPaths,
+)
 from aegis_llm.evaluation.reporter import (
     BenchmarkReporter,
     ComparisonReportPaths,
@@ -28,15 +40,23 @@ __all__ = [
     "BenchmarkRunner",
     "CVEvaluationResult",
     "ComparisonReportPaths",
+    "ErrorCase",
+    "GatewayLoadTester",
     "HybridJudge",
     "LLMJudge",
     "LOCOCategoryResult",
+    "LoadTestReportPaths",
+    "LoadTestResult",
     "MLEvalReportPaths",
     "MLGuardEvaluator",
     "ModelComparisonReporter",
     "ParetoAnalyzer",
     "ParetoPoint",
     "ParetoReportPaths",
+    "RealBenchmarkEvaluator",
+    "RealBenchmarkSummary",
+    "RealDatasetMetrics",
+    "RealEvalReportPaths",
     "ReportPaths",
     "RuleJudge",
     "compute_roc_auc",

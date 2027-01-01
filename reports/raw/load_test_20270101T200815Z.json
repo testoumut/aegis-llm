@@ -1,0 +1,28 @@
+{
+  "generated_at_utc": "2027-01-01T20:08:15.422812+00:00",
+  "result": {
+    "target": "in-process-asgi",
+    "total_requests": 5000,
+    "concurrency": 32,
+    "duration_sec": 12.2876,
+    "throughput_rps": 406.91,
+    "latency_mean_ms": 77.602,
+    "latency_p50_ms": 76.35,
+    "latency_p95_ms": 89.624,
+    "latency_p99_ms": 103.199,
+    "status_counts": {
+      "200": 4167,
+      "403": 833
+    },
+    "endpoint_counts": {
+      "/v1/chat": 1666,
+      "/v1/guard/prompt": 1668,
+      "/v1/guard/tool-chain": 1666
+    },
+    "peak_heap_mb": 14.506,
+    "rss_before_mb": 94.031,
+    "rss_after_mb": 119.859,
+    "rss_delta_mb": 25.828,
+    "error_count": 0
+  }
+}

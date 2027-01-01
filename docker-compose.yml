@@ -9,6 +9,8 @@ services:
     environment:
       OLLAMA_BASE_URL: "http://host.docker.internal:11434"
       AEGIS_AUDIT_LOG_PATH: "/app/logs/aegis_audit.jsonl"
+      AEGIS_API_KEY: "${AEGIS_API_KEY:-}"
+      AEGIS_RATE_LIMIT_RPM: "${AEGIS_RATE_LIMIT_RPM:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

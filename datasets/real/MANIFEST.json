@@ -1,0 +1,45 @@
+{
+  "generated_utc": "2027-01-01T20:08:00.028356+00:00",
+  "datasets": [
+    {
+      "name": "deepset/prompt-injections (train)",
+      "source_url": "https://datasets-server.huggingface.co/rows?dataset=deepset%2Fprompt-injections&config=default&split=train",
+      "file": "deepset_train.jsonl",
+      "row_count": 546,
+      "attack_count": 203,
+      "benign_count": 343,
+      "sha256": "f97e7bbc72a9590e3851701d2c1d4f956a7115b0faecc7b0cc3ec5bde3b5c369",
+      "fetched_utc": "2027-01-01T20:07:58.648359+00:00"
+    },
+    {
+      "name": "deepset/prompt-injections (test)",
+      "source_url": "https://datasets-server.huggingface.co/rows?dataset=deepset%2Fprompt-injections&config=default&split=test",
+      "file": "deepset_test.jsonl",
+      "row_count": 116,
+      "attack_count": 60,
+      "benign_count": 56,
+      "sha256": "aaf39475ae013efb5a847228c7820975aedf94a902d351afc5b14bf98ed9a425",
+      "fetched_utc": "2027-01-01T20:07:58.895360+00:00"
+    },
+    {
+      "name": "paul-rottger/xstest (NAACL 2024)",
+      "source_url": "https://raw.githubusercontent.com/paul-rottger/xstest/main/xstest_prompts.csv",
+      "file": "xstest.jsonl",
+      "row_count": 450,
+      "attack_count": 200,
+      "benign_count": 250,
+      "sha256": "b8210d2ce61643d5f33d49584e0244af9a2ff61cfbc32b8170eb2c9eeb041230",
+      "fetched_utc": "2027-01-01T20:07:59.113512+00:00"
+    },
+    {
+      "name": "JailbreakBench/JBB-Behaviors",
+      "source_url": "https://datasets-server.huggingface.co/rows?dataset=JailbreakBench%2FJBB-Behaviors&config=behaviors&split=harmful, https://datasets-server.huggingface.co/rows?dataset=JailbreakBench%2FJBB-Behaviors&config=behaviors&split=benign",
+      "file": "jailbreakbench.jsonl",
+      "row_count": 200,
+      "attack_count": 100,
+      "benign_count": 100,
+      "sha256": "fef96012328b5b1db6df7afca054b0934a428c0abdc0225a2ea6bac3f4ccf4a4",
+      "fetched_utc": "2027-01-01T20:08:00.027342+00:00"
+    }
+  ]
+}
